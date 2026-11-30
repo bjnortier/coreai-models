@@ -39,6 +39,10 @@ let package = Package(
                 "CoreAIObjectDetector"
             ]
         ),
+        .library(
+            name: "CoreAIDiarization",
+            targets: ["CoreAIDiarization"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.2.0"),
@@ -126,6 +130,16 @@ let package = Package(
             publicHeadersPath: "include"
         ),
 
+        // Speaker diarization (Nemotron-3-Diarization)
+        .target(
+            name: "CoreAIDiarization",
+            dependencies: ["CoreAIShared", "CoreAISpeech"],
+            path: "swift/Sources/CoreAIDiarization",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+
         // MARK: Executable targets
 
         .executableTarget(
@@ -197,6 +211,19 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "swift/Sources/Tools/benchmark",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .executableTarget(
+            name: "diarization",
+            dependencies: [
+                "CoreAIDiarization",
+                "CoreAIShared",
+                "CoreAISpeech",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Sources/Tools/diarization",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -277,6 +304,11 @@ let package = Package(
                 "TestUtilities",
             ],
             path: "swift/Tests/SpeechTests"
+        ),
+        .testTarget(
+            name: "DiarizationTests",
+            dependencies: ["CoreAIDiarization"],
+            path: "swift/Tests/DiarizationTests"
         ),
     ],
     swiftLanguageModes: [.v6],

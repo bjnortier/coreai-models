@@ -3,6 +3,7 @@ xcuserdata/
 *.ipa
 *.dSYM.zip
 *.dSYM
+.swiftpm/
 
 # System files
 .DS_Store
