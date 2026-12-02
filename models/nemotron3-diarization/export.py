@@ -6,14 +6,13 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "coreai-core==1.0.0b2",
-#     "coreai-torch==0.4.1",
+#     "coreai-core==1.0.0b3",
+#     "coreai-torch==0.4.3",
 #     "transformers>=5.18.0,<5.20",
 # ]
 #
 # [tool.uv]
 # index-url       = "https://pypi.org/simple"
-# prerelease      = "allow"
 # index-strategy  = "unsafe-best-match"
 # ///
 """Export Nemotron-3-Diarization as static-shape streaming steps.
@@ -241,7 +240,6 @@ def main():
             entrypoint_name=mode,
         )
     program = converter.to_coreai()
-    program.optimize()
     program.save_asset(bundle_dir / ASSET_NAME, _metadata(args.model, args.modes))
     print(f"[INFO] Saved {bundle_dir / ASSET_NAME}.")
 

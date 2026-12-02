@@ -6,15 +6,14 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "coreai-core==1.0.0b2",
-#     "coreai-torch==0.4.1",
+#     "coreai-core==1.0.0b3",
+#     "coreai-torch==0.4.3",
 #     "transformers>=5.18.0,<5.20",
 #     "librosa",
 # ]
 #
 # [tool.uv]
 # index-url       = "https://pypi.org/simple"
-# prerelease      = "allow"
 # index-strategy  = "unsafe-best-match"
 # ///
 """End-to-end check of an exported Nemotron-3-Diarization bundle against the HF model.
