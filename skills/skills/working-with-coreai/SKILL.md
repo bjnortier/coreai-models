@@ -66,6 +66,8 @@ ______________________________________________________________________
 ## Export (Python — coreai-torch)
 
 ```python
+from pathlib import Path
+
 import torch
 from coreai_torch import TorchConverter, get_decomp_table
 
@@ -78,8 +80,7 @@ program = (
     .add_exported_program(ep, input_names=["image"], output_names=["logits"])
     .to_coreai()
 )
-program.optimize()
-program.save_asset("model.aimodel")
+program.save_asset(Path("model.aimodel"))
 ```
 
 This is the simplest export pattern. Real models often need more — consult the [coreai-torch docs](https://apple.github.io/coreai-torch/index.html) and explore the export code in the coreai-models repo for patterns around:
@@ -98,6 +99,8 @@ Ahead of time (AOT) compilation of models can optionally be performed with:
 ```bash
 xcrun coreai-build compile model.aimodel --platform iOS
 ```
+
+For the iOS LLM exports, add `--preferred-compute neural-engine` (without it, they run on the GPU). See "Neural Engine model compiles but runs on CPU or GPU" in the model-authoring skill's `references/common_issues.md`.
 
 **Docs**: [Ahead-of-time compilation](https://developer.apple.com/documentation/coreai/compiling-core-ai-models-ahead-of-time)
 

@@ -8,10 +8,13 @@
 import pytest
 import torch
 
-from coreai_models.primitives.macos.cache import KVCache, SSMState
+import coreai_models.primitives.macos.cache as cache_module
+from coreai_models.primitives.macos.cache import DeltaNetCache, KVCache, SSMState
 from tests._runner_infra.testing_utils import (
+    MACOS_27_KNOWN_ISSUE,
     assert_close,
     run_compare_coreai_explicit_kv_cache,
+    uses_os_coreai,
 )
 
 
@@ -264,6 +267,8 @@ class TestKVCache:
         This verifies the pattern used by macOS models (e.g., Qwen2ForCausalLM) where
         forward(input_ids, position_ids, k_cache, v_cache) -> (logits, k_cache, v_cache).
         """
+        if uses_os_coreai():
+            pytest.skip(MACOS_27_KNOWN_ISSUE)
         N_KV_HEADS = 2
         HEAD_DIM = 4
         MAX_SEQ = 32
@@ -350,3 +355,93 @@ class TestSSMState:
             # Verify all previously updated states are correct
             for j in range(i + 1):
                 assert_close(ssm_state.states[j], res[j])
+
+    @staticmethod
+    @pytest.mark.parametrize("state_dims", [(4, 6), (3, 4, 5)])
+    def test_update_states_slice_bounds_cover_all_dims(monkeypatch, state_dims) -> None:
+        """update_states must build begin/end that span every cache dimension.
+
+        AIProgram.optimize rejects a slice_update whose begin and end ranks
+        differ; eager right-pads via zip(strict=False) and never surfaces the
+        mismatch, so capture the indices update_states passes down and assert
+        the equal-rank invariant directly (plus the written values).
+        """
+        n_layers, batch_size = 2, 1
+        states = torch.zeros(n_layers, batch_size, *state_dims)
+        ssm_state = SSMState(states)
+
+        captured: dict[str, torch.Tensor] = {}
+        real_slice_update = cache_module.mutable_slice_update
+
+        def spy(*args, **kwargs):
+            captured["begin"] = kwargs["begin"]
+            captured["end"] = kwargs["end"]
+            return real_slice_update(*args, **kwargs)
+
+        monkeypatch.setattr(cache_module, "mutable_slice_update", spy)
+
+        layer_idx = 1
+        new_state = torch.randn(batch_size, *state_dims)
+        ssm_state.update_states(layer_idx, new_state)
+
+        assert captured["begin"].numel() == states.dim()
+        assert captured["end"].numel() == states.dim()
+
+        assert_close(ssm_state.states[layer_idx], new_state)
+        assert_close(ssm_state.states[0], torch.zeros(batch_size, *state_dims))
+
+
+class _MockDeltaNetConfig:
+    num_hidden_layers = 3
+    linear_num_value_heads = 4
+    linear_num_key_heads = 2
+    linear_key_head_dim = 8
+    linear_value_head_dim = 8
+    linear_conv_kernel_dim = 3
+
+
+class TestDeltaNetCache:
+    KEY_DIM = _MockDeltaNetConfig.linear_key_head_dim * _MockDeltaNetConfig.linear_num_key_heads
+    VALUE_DIM = (
+        _MockDeltaNetConfig.linear_value_head_dim * _MockDeltaNetConfig.linear_num_value_heads
+    )
+    CONV_DIM = KEY_DIM * 2 + VALUE_DIM
+    CONV_KERNEL = _MockDeltaNetConfig.linear_conv_kernel_dim
+
+    def test_update_conv_state(self) -> None:
+        config = _MockDeltaNetConfig()
+        conv_states, recurrent_states = DeltaNetCache.create_cache_tensors(
+            config, n_layers=config.num_hidden_layers
+        )
+        cache = DeltaNetCache(conv_states, recurrent_states)
+
+        window = (1, self.CONV_KERNEL, self.CONV_DIM)
+        assert conv_states.shape == (config.num_hidden_layers, *window)
+
+        expected = []
+        for i in range(config.num_hidden_layers):
+            new_state = torch.randn(*window)
+            expected.append(new_state)
+            cache.update_conv_state(i, new_state)
+            for j in range(i + 1):
+                assert_close(cache.conv_states[j], expected[j])
+
+    def test_update_recurrent_state(self) -> None:
+        config = _MockDeltaNetConfig()
+        conv_states, recurrent_states = DeltaNetCache.create_cache_tensors(
+            config, n_layers=config.num_hidden_layers
+        )
+        cache = DeltaNetCache(conv_states, recurrent_states)
+
+        expected = []
+        for i in range(config.num_hidden_layers):
+            new_state = torch.randn(
+                1,
+                config.linear_num_value_heads,
+                config.linear_key_head_dim,
+                config.linear_value_head_dim,
+            )
+            expected.append(new_state)
+            cache.update_recurrent_state(i, new_state)
+            for j in range(i + 1):
+                assert_close(cache.recurrent_states[j], expected[j])

@@ -14,7 +14,7 @@ CLI:
     uv run coreai.model.registry --model-info clip-vit-b32 --type utility --as-export-args
 
 `--type` selects the preset table (`llm`, `diffusion`, or `utility`).
-`--platform` (`macOS` / `iOS`) filters LLM variants and utility model platforms.
+`--platform` (`macOS` / `iOS`) filters LLM and diffusion variants and utility model platforms.
 """
 
 from __future__ import annotations
@@ -42,7 +42,8 @@ class ModelPreset:
     hf_id: str
     family: str
     type: str  # "llm" | "diffusion"
-    variant: str | None = None  # "macOS" | "iOS" for llm; None for diffusion
+    # "macOS" | "iOS" for llm and Sana Sprint; None for the other diffusion models
+    variant: str | None = None
     compression: str = "none"
     compute_precision: str | None = None  # None = use export tool default
     max_context_length: int | None = None  # llm-only; None for diffusion
@@ -51,6 +52,15 @@ class ModelPreset:
     # Optional YAML config path, resolved relative to the repo root in the
     # source tree (e.g. `models/qwen3/qwen3_0_6b_mixed_4bit_8bit.yaml`).
     compression_config: str | None = None
+    # Override HuggingFace model_type for registry lookup. Use when a model's
+    # config.json reports a type we don't want to register globally (e.g.
+    # SmolLM2 reports "llama" but we use the qwen2 export path).
+    _model_type_override: str | None = None
+    # ModelScope repo id for the download-backend override map. Defaults to
+    # the HF id — presets whose repo exists under the same org/name on both
+    # hubs leave this as None. Only namespace-differing models need an entry
+    # (currently just gpt-oss-20b).
+    modelscope_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,8 +92,31 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         32768,
     ),
+    ModelPreset(
+        "qwen2.5-1.5b-instruct-8bit-kv",
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        "qwen2.5",
+        "llm",
+        "macOS",
+        "4bit_weights_8bit_kv_cache",
+        "float16",
+        32768,
+        notes="INT4 per-block weights and INT8 per-tensor KV cache.",
+    ),
     ModelPreset("qwen3-0.6b", "Qwen/Qwen3-0.6B", "qwen3", "llm", "macOS", "4bit", "float16", 8192),
+    ModelPreset("qwen3-1.7b", "Qwen/Qwen3-1.7B", "qwen3", "llm", "macOS", "4bit", "float16", 32768),
     ModelPreset("qwen3-4b", "Qwen/Qwen3-4B", "qwen3", "llm", "macOS", "4bit", "float16", 40960),
+    ModelPreset(
+        "qwen3-4b-8bit-kv",
+        "Qwen/Qwen3-4B",
+        "qwen3",
+        "llm",
+        "macOS",
+        "4bit_weights_8bit_kv_cache",
+        "float16",
+        40960,
+        notes=("INT4 per-block weights and INT8 per-tensor KV cache."),
+    ),
     ModelPreset("qwen3-8b", "Qwen/Qwen3-8B", "qwen3", "llm", "macOS", "4bit", "float16", 40960),
     ModelPreset(
         "qwen3-coder-30b-a3b-instruct",
@@ -119,6 +152,16 @@ LLM_PRESETS: list[ModelPreset] = [
         8192,
     ),
     ModelPreset(
+        "mistral-7b-instruct-v0.3",
+        "mistralai/Mistral-7B-Instruct-v0.3",
+        "mistral",
+        "llm",
+        "iOS",
+        "4bit_weight_palettized_group8",
+        "float16",
+        IOS_DEFAULT_MAX_CONTEXT_LENGTH,
+    ),
+    ModelPreset(
         "mixtral-8x7b-instruct-v0.1",
         "mistralai/Mixtral-8x7B-Instruct-v0.1",
         "mixtral",
@@ -129,7 +172,291 @@ LLM_PRESETS: list[ModelPreset] = [
         32768,
     ),
     ModelPreset(
-        "gpt-oss-20b", "openai/gpt-oss-20b", "gpt-oss", "llm", "macOS", "none", "bfloat16", 32768
+        "gpt-oss-20b",
+        "openai/gpt-oss-20b",
+        "gpt-oss",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        32768,
+        modelscope_id="openai-mirror/gpt-oss-20b",
+    ),
+    ModelPreset(
+        "phi-4-mini-instruct",
+        "microsoft/Phi-4-mini-instruct",
+        "phi3",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        131072,
+        compression_config="models/phi/phi_4bit_down_int8.yaml",
+    ),
+    ModelPreset(
+        "phi-3-mini-instruct",
+        "microsoft/Phi-3-mini-4k-instruct",
+        "phi3",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        4096,
+        compression_config="models/phi/phi_4bit_embedding_excluded.yaml",
+    ),
+    ModelPreset(
+        "phi-3.5-mini-instruct",
+        "microsoft/Phi-3.5-mini-instruct",
+        "phi3",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        131072,
+        compression_config="models/phi/phi_4bit_embedding_excluded.yaml",
+    ),
+    ModelPreset(
+        "muse-glimmer-30b",
+        "meta-models/Muse-Glimmer-30B",
+        "muse_glimmer",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        131072,
+    ),
+    ModelPreset(
+        "muse-glimmer-30b-drafter",
+        "meta-models/Muse-Glimmer-30B-assistant",
+        "muse_glimmer",
+        "llm",
+        "macOS",
+        "none",
+        "float16",
+        131072,
+    ),
+    ModelPreset(
+        "smollm2-1.7b-instruct",
+        "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "smollm2",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        8192,
+        compression_config="models/smollm2/smollm2_4bit_embedding_excluded.yaml",
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm2-360m-instruct",
+        "HuggingFaceTB/SmolLM2-360M-Instruct",
+        "smollm2",
+        "llm",
+        "macOS",
+        "none",
+        "float16",
+        8192,
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm2-135m-instruct",
+        "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "smollm2",
+        "llm",
+        "macOS",
+        "none",
+        "float16",
+        8192,
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm3-3b",
+        "HuggingFaceTB/SmolLM3-3B",
+        "smollm3",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        8192,
+        compression_config="models/smollm3/smollm3_mixed_4bit_8bit.yaml",
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm3-3b-base",
+        "HuggingFaceTB/SmolLM3-3B-Base",
+        "smollm3",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        8192,
+        compression_config="models/smollm3/smollm3_mixed_4bit_8bit.yaml",
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "gemma-3n-e2b-it",
+        "google/gemma-3n-E2B-it",
+        "gemma3n",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        32768,
+        compression_config="models/gemma3n/gemma3n_e2b_4bit_embedding_excluded.yaml",
+    ),
+    ModelPreset(
+        "gemma-3n-e4b-it",
+        "google/gemma-3n-E4B-it",
+        "gemma3n",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        32768,
+        compression_config="models/gemma3n/gemma3n_e2b_4bit_embedding_excluded.yaml",
+    ),
+    ModelPreset(
+        "gemma-3n-e2b",
+        "google/gemma-3n-E2B",
+        "gemma3n",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        32768,
+        compression_config="models/gemma3n/gemma3n_e2b_4bit_embedding_excluded.yaml",
+    ),
+    ModelPreset(
+        "gemma-3n-e4b",
+        "google/gemma-3n-E4B",
+        "gemma3n",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        32768,
+        compression_config="models/gemma3n/gemma3n_e2b_4bit_embedding_excluded.yaml",
+    ),
+    ModelPreset(
+        "olmo2-1b-instruct",
+        "allenai/OLMo-2-0425-1B-Instruct",
+        "olmo2",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        4096,
+    ),
+    # Qwen3.5 / Qwen3.6: hybrid full-attention + gated-delta-net decoders.
+    ModelPreset(
+        "qwen3.5-0.8b",
+        "Qwen/Qwen3.5-0.8B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.5-2b",
+        "Qwen/Qwen3.5-2B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.5-4b",
+        "Qwen/Qwen3.5-4B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.5-9b",
+        "Qwen/Qwen3.5-9B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.5-27b",
+        "Qwen/Qwen3.5-27B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.6-27b",
+        "Qwen/Qwen3.6-27B",
+        "qwen3.6",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.8-27b",
+        "Qwen/Qwen3.8-27B",
+        "qwen3.8",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.5-35b-a3b",
+        "Qwen/Qwen3.5-35B-A3B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.6-35b-a3b",
+        "Qwen/Qwen3.6-35B-A3B",
+        "qwen3.6",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
+    ),
+    ModelPreset(
+        "qwen3.5-122b-a10b",
+        "Qwen/Qwen3.5-122B-A10B",
+        "qwen3.5",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        262144,
+        compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
     ),
     # --- iOS (compression = palettized) ---
     ModelPreset(
@@ -154,6 +481,17 @@ LLM_PRESETS: list[ModelPreset] = [
         IOS_DEFAULT_MAX_CONTEXT_LENGTH,
     ),
     ModelPreset(
+        "qwen3-1.7b",
+        "Qwen/Qwen3-1.7B",
+        "qwen3",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        IOS_DEFAULT_MAX_CONTEXT_LENGTH,
+        compression_config="models/qwen3/qwen3_1_7b_6bit.yaml",
+    ),
+    ModelPreset(
         "qwen3-4b",
         "Qwen/Qwen3-4B",
         "qwen3",
@@ -164,6 +502,166 @@ LLM_PRESETS: list[ModelPreset] = [
         IOS_DEFAULT_MAX_CONTEXT_LENGTH,
         compression_config="models/qwen3/qwen3_4b_mixed_4bit_8bit.yaml",
     ),
+    ModelPreset(
+        "qwen3-8b",
+        "Qwen/Qwen3-8B",
+        "qwen3",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        IOS_DEFAULT_MAX_CONTEXT_LENGTH,
+        compression_config="models/qwen3/qwen3_8b_mixed_4bit_8bit.yaml",
+    ),
+    ModelPreset(
+        "smollm2-1.7b-instruct",
+        "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "smollm2",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        4096,
+        compression_config="models/smollm2/smollm2_1_7b_6bit.yaml",
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm2-360m-instruct",
+        "HuggingFaceTB/SmolLM2-360M-Instruct",
+        "smollm2",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        4096,
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm2-135m-instruct",
+        "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "smollm2",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        4096,
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm3-3b",
+        "HuggingFaceTB/SmolLM3-3B",
+        "smollm3",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        4096,
+        compression_config="models/smollm3/smollm3_3b_6bit.yaml",
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "smollm3-3b-base",
+        "HuggingFaceTB/SmolLM3-3B-Base",
+        "smollm3",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        4096,
+        compression_config="models/smollm3/smollm3_3b_6bit.yaml",
+        _model_type_override="qwen2",
+    ),
+    ModelPreset(
+        "olmo2-1b-instruct",
+        "allenai/OLMo-2-0425-1B-Instruct",
+        "olmo2",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        IOS_DEFAULT_MAX_CONTEXT_LENGTH,
+        compression_config="models/olmo2/olmo2_1b_6bit.yaml",
+    ),
+    ModelPreset(
+        "gemma4-e2b-it",
+        "google/gemma-4-E2B-it",
+        "gemma4",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        131072,
+        compression_config="models/gemma4/4bit_palettized.yaml",
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe -- doesn't fit "
+            "coreai.llm.export's single-graph pipeline: a per-context blocked ladder "
+            "of statically-shaped programs, externalized Per-Layer Embeddings, and "
+            "precomputed dual-RoPE rows). Pass --include-vision for image input."
+        ),
+    ),
+    ModelPreset(
+        "gemma4-e2b-it-qat",
+        "google/gemma-4-E2B-it-qat-mobile-transformers",
+        "gemma4",
+        "llm",
+        "iOS",
+        "native_quantized",
+        "float16",
+        131072,
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe, as gemma4-e2b-it). "
+            "The quantization-aware-trained checkpoint keeps its own quantized weights, so it "
+            "is not palettized: the export refuses --compression, --compression-config and "
+            "--include-vision for it."
+        ),
+    ),
+    ModelPreset(
+        "gemma4-e4b-it",
+        "google/gemma-4-E4B-it",
+        "gemma4",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        131072,
+        compression_config="models/gemma4/4bit_palettized.yaml",
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe -- doesn't fit "
+            "coreai.llm.export's single-graph pipeline: a per-context blocked ladder "
+            "of statically-shaped programs, externalized Per-Layer Embeddings, and "
+            "precomputed dual-RoPE rows). Pass --include-vision for image input."
+        ),
+    ),
+    ModelPreset(
+        "qwen3.5-2b",
+        "Qwen/Qwen3.5-2B",
+        "qwen3.5",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        32768,
+        compression_config="models/qwen3_5/qwen3_5_2b_4bit_palettized.yaml",
+        notes=(
+            "Exported via models/qwen3_5/export.py (standalone recipe -- a per-bucket static "
+            "ladder with DeltaNet state, not coreai.llm.export). This preset serves evaluation."
+        ),
+    ),
+    ModelPreset(
+        "qwen3.5-4b",
+        "Qwen/Qwen3.5-4B",
+        "qwen3.5",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        32768,
+        compression_config="models/qwen3_5/qwen3_5_4b_4bit_palettized.yaml",
+        notes=(
+            "Exported via models/qwen3_5/export.py (standalone recipe -- a per-bucket static "
+            "ladder with DeltaNet state, not coreai.llm.export). This preset serves evaluation."
+        ),
+    ),
 ]
 
 # ---------------------------------------------------------------------------
@@ -171,36 +669,6 @@ LLM_PRESETS: list[ModelPreset] = [
 # ---------------------------------------------------------------------------
 
 DIFFUSION_PRESETS: list[ModelPreset] = [
-    ModelPreset(
-        "sd-1.5",
-        "runwayml/stable-diffusion-v1-5",
-        "stable-diffusion",
-        "diffusion",
-        None,
-        "none",
-        "float16",
-        None,
-    ),
-    ModelPreset(
-        "sd-2.1",
-        "sd2-community/stable-diffusion-2-1",
-        "stable-diffusion",
-        "diffusion",
-        None,
-        "none",
-        "float16",
-        None,
-    ),
-    ModelPreset(
-        "sd-3.5-medium",
-        "stabilityai/stable-diffusion-3.5-medium",
-        "stable-diffusion-3",
-        "diffusion",
-        None,
-        "none",
-        "float16",
-        None,
-    ),
     ModelPreset(
         "flux2-klein-4b",
         "black-forest-labs/FLUX.2-klein-4B",
@@ -212,27 +680,94 @@ DIFFUSION_PRESETS: list[ModelPreset] = [
         None,
         notes="4bit recommended; use --compression none for full precision",
     ),
+    ModelPreset(
+        "wan-t2v-1.3b",
+        "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+        "wan",
+        "diffusion",
+        None,
+        "none",
+        "float16",
+        None,
+    ),
+    ModelPreset(
+        "sana-sprint-0.6b",
+        "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers",
+        "sana-sprint",
+        "diffusion",
+        "macOS",
+        "t8bit-te4bit-asym",
+        "bfloat16",
+        None,
+    ),
+    ModelPreset(
+        "sana-sprint-0.6b",
+        "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers",
+        "sana-sprint",
+        "diffusion",
+        "iOS",
+        "te6bit-tok8-tx8bit-pal",
+        "float16",
+        None,
+        notes="Neural Engine float16 build (--platform iOS)",
+    ),
+    ModelPreset(
+        "sana-sprint-1.6b",
+        "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers",
+        "sana-sprint",
+        "diffusion",
+        "macOS",
+        "t8bit-te4bit-asym",
+        "bfloat16",
+        None,
+    ),
+    ModelPreset(
+        "sana-sprint-1.6b",
+        "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers",
+        "sana-sprint",
+        "diffusion",
+        "iOS",
+        "te6bit-tok8-tx8bit-pal",
+        "float16",
+        None,
+        notes="Neural Engine float16 build (--platform iOS)",
+    ),
 ]
 
 # ---------------------------------------------------------------------------
-# Utility model presets (standalone export scripts)
+# Utility model presets (export_script: a models/<name>/export.py script or a console script)
 # ---------------------------------------------------------------------------
 
 UTILITY_PRESETS: list[UtilityModel] = [
     # --- Embedding ---
     UtilityModel(
+        "embeddinggemma-2",
+        "google/embeddinggemma-2",
+        "embeddinggemma",
+        "embedding",
+        "coreai.embedding.export",
+    ),
+    UtilityModel(
         "clip-vit-b32",
         "openai/clip-vit-base-patch32",
         "clip",
         "embedding",
-        "models/clip/export.py",
+        "coreai.embedding.export",
     ),
     UtilityModel(
         "clap-htsat",
         "laion/clap-htsat-unfused",
         "clap",
         "embedding",
-        "models/clap/export.py",
+        "coreai.embedding.export",
+    ),
+    UtilityModel(
+        "qwen3-embedding-0.6b",
+        "Qwen/Qwen3-Embedding-0.6B",
+        "qwen3-embedding",
+        "embedding",
+        "coreai.embedding.export",
+        platforms=("macOS",),
     ),
     # --- ASR ---
     UtilityModel(
@@ -285,6 +820,13 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "sam3",
         "segmentation",
         "models/sam3/export.py",
+    ),
+    UtilityModel(
+        "sam3-video",
+        "facebook/sam3",
+        "sam3_video",
+        "segmentation",
+        "models/sam3_video/export.py",
     ),
     # --- Depth ---
     UtilityModel(
@@ -468,9 +1010,12 @@ def try_lookup_preset_by_hf_id(
         return candidates[0]
     if variant is None:
         macos = [p for p in candidates if p.variant == "macOS"]
-        if len(macos) == 1:
+        if macos:
             return macos[0]
-    return None
+        return None
+    # A variant was requested but several presets share this hf_id+variant.
+    # So prefer the first-registered preset.
+    return candidates[0]
 
 
 def families(model_type: str, *, include_experimental: bool = False) -> list[str]:
@@ -549,6 +1094,8 @@ def _preset_to_export_args(preset: ModelPreset) -> list[str]:
     # Skip the flag for the macOS default to match the batch scripts.
     if preset.type == "llm" and preset.variant and preset.variant != "macOS":
         args += ["--platform", preset.variant]
+    if preset.type == "diffusion" and preset.variant == "iOS":
+        args += ["--platform", "iOS"]
     return args
 
 
@@ -561,12 +1108,12 @@ def _preset_to_output_name(preset: ModelPreset) -> str:
     preset points at a YAML config, the YAML stem (which encodes model identity)
     replaces the `<hf_tail>_<compression>` segment to avoid duplication.
 
-    Diffusion: the HF id's tail (e.g. `stable-diffusion-v1-5`); the export
-    tool writes a directory of components there.
+    Diffusion: the HF id's tail (e.g. `FLUX.2-klein-4B`), plus `-ios` for an iOS preset; the
+    export tool writes a directory of components there.
     """
     tail = preset.hf_id.split("/")[-1]
     if preset.type == "diffusion":
-        return tail
+        return f"{tail}-ios" if preset.variant == "iOS" else tail
     if preset.variant == "macOS":
         variant_suffix = "_dynamic"
     elif preset.variant == "iOS":
@@ -621,9 +1168,17 @@ def _format_diffusion_header() -> str:
     return f"{'SHORT_NAME':32s} {'COMPRESSION':18s} HF_ID"
 
 
-def _utility_to_export_args(model: UtilityModel) -> list[str]:
-    """Build the shell command to export a utility model."""
-    return ["uv", "run", model.export_script, "--model", model.hf_id]
+def _utility_to_export_args(model: UtilityModel, platform: str | None = None) -> list[str]:
+    """Build the shell command to export a utility model.
+
+    Scripts (``*.py``) take ``--model <hf_id>``; console scripts take the short name and
+    ``--platform iOS`` when targeting iOS.
+    """
+    if model.export_script.endswith(".py"):
+        return ["uv", "run", model.export_script, "--model", model.hf_id]
+    return ["uv", "run", model.export_script, model.short_name] + (
+        ["--platform", "iOS"] if platform == "iOS" else []
+    )
 
 
 def _format_utility_row(u: UtilityModel) -> str:
@@ -654,8 +1209,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--platform",
         choices=KNOWN_VARIANTS,
-        help="Platform filter (macOS / iOS). Filters LLM variants and utility model platforms; "
-        "diffusion entries are excluded when --platform is set.",
+        help="Platform filter (macOS / iOS). Filters LLM and Sana Sprint variants and utility "
+        "model platforms; diffusion entries without a platform (FLUX.2, Wan) are excluded "
+        "when --platform is set.",
     )
     parser.add_argument(
         "--family",
@@ -721,7 +1277,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="format",
         const="export-args",
         help="Print the argv to forward to coreai.{type}.export. "
-        "Requires --model-info plus --platform for LLM.",
+        "Requires --model-info plus --platform for LLM and Sana Sprint.",
     )
     fmt.add_argument(
         "--as-output-name",
@@ -731,7 +1287,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print the basename the export tool would write for "
         "this preset (LLM: bundle directory name; "
         "diffusion: model directory name). "
-        "Requires --model-info plus --platform for LLM.",
+        "Requires --model-info plus --platform for LLM and Sana Sprint.",
     )
     parser.set_defaults(format="text")
 
@@ -928,7 +1484,7 @@ def _action_utility_model_info(args: argparse.Namespace) -> None:
         sys.stderr.write(f"Error: model {args.model_info!r} has no --platform {args.platform!r}\n")
         sys.exit(1)
     if args.format == "export-args":
-        print(" ".join(_utility_to_export_args(model)))
+        print(" ".join(_utility_to_export_args(model, args.platform)))
     elif args.format == "json":
         print(json.dumps(asdict(model), indent=2))
     elif args.format == "tsv":

@@ -11,6 +11,80 @@ from functools import lru_cache
 import torch.nn as nn
 
 
+def _register_novel_configs() -> None:
+    """Register model types not in our transformers version with AutoConfig."""
+    try:
+        from transformers import AutoConfig, PretrainedConfig
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+        if "muse_glimmer" not in CONFIG_MAPPING_NAMES:
+
+            class _MuseGlimmerTextConfig(PretrainedConfig):
+                model_type = "muse_glimmer_text"
+
+                def __init__(self, **kwargs):
+                    kwargs.setdefault("hidden_size", 64)
+                    kwargs.setdefault("num_attention_heads", 4)
+                    kwargs.setdefault("num_key_value_heads", 2)
+                    kwargs.setdefault("intermediate_size", 128)
+                    kwargs.setdefault("vocab_size", 200)
+                    kwargs.setdefault("max_position_embeddings", 512)
+                    kwargs.setdefault("head_dim", 16)
+                    kwargs.setdefault("rms_norm_eps", 1e-5)
+                    kwargs.setdefault("sliding_window", 8)
+                    kwargs.setdefault("output_multiplier", 0.196)
+                    kwargs.setdefault("qk_scale_factor", 3.87)
+                    kwargs.setdefault("final_logit_softcapping", 20.0)
+                    kwargs.setdefault("tie_word_embeddings", False)
+                    kwargs.setdefault("post_norm_eps", 1e-8)
+                    n_layers = kwargs.setdefault("num_hidden_layers", 4)
+                    # Ensure layer_types/layer_rope_theta match num_hidden_layers
+                    pattern = ["sliding_attention"] * 3 + ["full_attention"]
+                    theta_pattern = [500000.0, 500000.0, 500000.0, 0]
+                    kwargs.setdefault("layer_types", (pattern * ((n_layers // 4) + 1))[:n_layers])
+                    kwargs.setdefault(
+                        "layer_rope_theta", (theta_pattern * ((n_layers // 4) + 1))[:n_layers]
+                    )
+                    super().__init__(**kwargs)
+
+            class _MuseGlimmerConfig(PretrainedConfig):
+                model_type = "muse_glimmer"
+
+                def __init__(self, **kwargs):
+                    tc = kwargs.pop("text_config", None)
+                    super().__init__(**kwargs)
+                    if isinstance(tc, dict):
+                        self.text_config = _MuseGlimmerTextConfig(**tc)
+                    elif tc is not None:
+                        self.text_config = tc
+
+            class _MuseGlimmerAssistantConfig(PretrainedConfig):
+                model_type = "muse_glimmer_assistant"
+
+                def __init__(self, **kwargs):
+                    kwargs.setdefault("hidden_size", 4096)
+                    kwargs.setdefault("num_attention_heads", 32)
+                    kwargs.setdefault("num_key_value_heads", 8)
+                    kwargs.setdefault("intermediate_size", 14336)
+                    kwargs.setdefault("vocab_size", 262144)
+                    kwargs.setdefault("max_position_embeddings", 131072)
+                    kwargs.setdefault("head_dim", 128)
+                    kwargs.setdefault("rms_norm_eps", 1e-5)
+                    kwargs.setdefault("sliding_window", 2048)
+                    kwargs.setdefault("num_hidden_layers", 5)
+                    kwargs.setdefault("rope_parameters", {"rope_theta": 500000.0})
+                    super().__init__(**kwargs)
+
+            AutoConfig.register("muse_glimmer", _MuseGlimmerConfig)
+            AutoConfig.register("muse_glimmer_text", _MuseGlimmerTextConfig)
+            AutoConfig.register("muse_glimmer_assistant", _MuseGlimmerAssistantConfig)
+    except Exception:
+        pass
+
+
+_register_novel_configs()
+
+
 @dataclass
 class ModelEntry:
     """Registry entry for a model family."""
@@ -25,30 +99,62 @@ class ModelEntry:
     #     (e.g. "language_model." for Gemma-3). Stripped before assignment.
     hf_config_attr: str | None = None
     hf_state_dict_prefix: str = ""
+    # Optional override for tokenizer download. When the checkpoint has no
+    # tokenizer (e.g. a drafter that shares one with its target model), set
+    # this to the HF model ID that carries the tokenizer.
+    tokenizer_model_id: str | None = None
+    # iOS models that export through their own script rather than `coreai.llm.export` (the
+    # `ios_class` then serves evaluation only). `coreai.llm.export --variant iOS` refuses
+    # them up front and points at the script.
+    ios_export_script: str | None = None
+    # Speculative decoding: drafter model class, HF checkpoint, and runtime config.
+    # When all three are set, ``--with-drafter`` exports the drafter alongside the
+    # target into the same bundle.
+    drafter_class: type[nn.Module] | None = None
+    drafter_model_id: str | None = None
+    drafter_config: dict | None = None
 
 
 @lru_cache(maxsize=1)
 def _get_registry() -> dict[str, ModelEntry]:
     """Build the model registry (cached singleton). Lazy imports to avoid circular deps."""
     from coreai_models.models.ios.mistral import MistralForCausalLMForiOS
+    from coreai_models.models.ios.olmo2 import Olmo2ForCausalLMForiOS
     from coreai_models.models.ios.qwen2 import Qwen2ForCausalLMForiOS
     from coreai_models.models.ios.qwen3 import Qwen3ForCausalLMForiOS
+    from coreai_models.models.ios.qwen3_5 import Qwen3_5ForCausalLMForiOS
+    from coreai_models.models.macos.diffusion_gemma import DiffusionGemmaEncoder
     from coreai_models.models.macos.gemma3_text import Gemma3ForCausalLM
+    from coreai_models.models.macos.gemma3n import Gemma3nForCausalLM
     from coreai_models.models.macos.gpt_oss import GptOssForCausalLM
     from coreai_models.models.macos.mistral import MistralForCausalLM
     from coreai_models.models.macos.mixtral import MixtralForCausalLM
+    from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
+    from coreai_models.models.macos.muse_glimmer_drafter_ring import MuseGlimmerDrafterForCausalLM
+    from coreai_models.models.macos.olmo2 import Olmo2ForCausalLM
+    from coreai_models.models.macos.phi3 import Phi3ForCausalLM
     from coreai_models.models.macos.qwen2 import Qwen2ForCausalLM
     from coreai_models.models.macos.qwen3 import Qwen3ForCausalLM
+    from coreai_models.models.macos.qwen3_5 import Qwen3_5ForCausalLM
     from coreai_models.models.macos.qwen3_moe import Qwen3MoeForCausalLM
     from coreai_models.models.macos.qwen3_vl import (
         Qwen3VLForCausalLM,
     )
 
     return {
+        "diffusion_gemma_text": ModelEntry(
+            macos_class=DiffusionGemmaEncoder,
+            hf_config_attr="text_config",
+        ),
         "gemma3_text": ModelEntry(
             macos_class=Gemma3ForCausalLM,
             hf_config_attr="text_config",
             hf_state_dict_prefix="language_model.",
+        ),
+        "gemma3n_text": ModelEntry(
+            macos_class=Gemma3nForCausalLM,
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="model.language_model.",
         ),
         "gpt_oss": ModelEntry(
             macos_class=GptOssForCausalLM,
@@ -60,6 +166,28 @@ def _get_registry() -> dict[str, ModelEntry]:
         "mixtral": ModelEntry(
             macos_class=MixtralForCausalLM,
         ),
+        "olmo2": ModelEntry(
+            macos_class=Olmo2ForCausalLM,
+            ios_class=Olmo2ForCausalLMForiOS,
+        ),
+        "muse_glimmer_text": ModelEntry(
+            macos_class=MuseGlimmerForCausalLM,
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="model.language_model.",
+            drafter_class=MuseGlimmerDrafterForCausalLM,
+            drafter_model_id="meta-models/Muse-Glimmer-30B-assistant",
+            drafter_config={
+                "num_draft_tokens": 5,
+                "shared_embeddings": True,
+            },
+        ),
+        "muse_glimmer_assistant": ModelEntry(
+            macos_class=MuseGlimmerDrafterForCausalLM,
+            tokenizer_model_id="meta-models/Muse-Glimmer-30B",
+        ),
+        "phi3": ModelEntry(
+            macos_class=Phi3ForCausalLM,
+        ),
         "qwen2": ModelEntry(
             macos_class=Qwen2ForCausalLM,
             ios_class=Qwen2ForCausalLMForiOS,
@@ -70,6 +198,20 @@ def _get_registry() -> dict[str, ModelEntry]:
         ),
         "qwen3_moe": ModelEntry(
             macos_class=Qwen3MoeForCausalLM,
+        ),
+        # Qwen3.5 / Qwen3.5-MoE: hybrid full-attention + gated-delta-net decoders.
+        # Both checkpoints wrap the decoder under `text_config` / `model.language_model.`.
+        "qwen3_5": ModelEntry(
+            macos_class=Qwen3_5ForCausalLM,
+            ios_class=Qwen3_5ForCausalLMForiOS,
+            ios_export_script="models/qwen3_5/export.py",
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="model.language_model.",
+        ),
+        "qwen3_5_moe": ModelEntry(
+            macos_class=Qwen3_5ForCausalLM,
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="model.language_model.",
         ),
         # Qwen3-VL: vision-language model.
         # macos_class = standard text decoder (input_ids, for text-only use).
@@ -85,7 +227,11 @@ def _get_registry() -> dict[str, ModelEntry]:
 # Type alias for the remapping dict
 MODEL_TYPE_REMAPPING: dict[str, str] = {
     "gemma3": "gemma3_text",
+    "gemma3n": "gemma3n_text",
+    "diffusion_gemma": "diffusion_gemma_text",
+    "muse_glimmer": "muse_glimmer_text",
     "qwen2_5": "qwen2",
+    "smollm3": "qwen2",
 }
 
 

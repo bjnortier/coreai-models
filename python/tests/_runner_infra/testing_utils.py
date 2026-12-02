@@ -21,14 +21,18 @@ from __future__ import annotations
 
 import asyncio
 import collections.abc
+import functools
 import inspect
 import os
+import platform
 import re
+import sys
 import tempfile
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import pytest
@@ -636,8 +640,6 @@ async def _async_get_coreai_program(
     register_custom_torch_lowering(importer)
     coreai_program = importer.to_coreai()
 
-    coreai_program.optimize()
-
     return coreai_program
 
 
@@ -713,7 +715,7 @@ def run_compare_coreai(
     atol: float = 1e-5,
     rtol: float = 1e-5,
 ) -> None:
-    asyncio.run(
+    _run_coreai(
         _asyn_run_compare_coreai(
             model=model,
             inputs=inputs,
@@ -797,7 +799,7 @@ def run_compare_coreai_explicit_kv_cache(
     Assumes inputs are (input_ids, position_ids, k_cache, v_cache).
     Exports, converts, runs Core AI runtime, and compares outputs against torch.
     """
-    asyncio.run(
+    _run_coreai(
         _async_run_compare_coreai_explicit_kv_cache(
             model=model,
             inputs=inputs,
@@ -825,6 +827,8 @@ class ForCausalLMTestBase:
     _test_weights_tying: bool = False
     _test_kv_cache: bool = True
     _test_weight_activation_quantization: bool = False
+    _test_eager_activation_quantization: bool = True
+    _test_kv_cache_quantization: bool = False
 
     @pytest.fixture(autouse=True)
     def _skip_if_hf_unreachable(self) -> None:
@@ -943,19 +947,26 @@ class ForCausalLMTestBase:
         assert lm_head_node is not None
         assert len(lm_head_node.users) == 2
 
+    @pytest.mark.parametrize("quantization_mode", ["eager", "graph"])
     @pytest.mark.parametrize("activation_quantization", [True, False])
     @pytest.mark.usefixtures("disable_hf_impl_for_coreai")
-    def test_weight_activation_quantization(self, activation_quantization) -> None:
+    def test_weight_activation_quantization(
+        self, activation_quantization: bool, quantization_mode: Literal["eager", "graph"]
+    ) -> None:
         """
         Test that weight and weight + activation quantization produces a mlirb model
-        through Core AI export.
+        through Core AI export, in both eager- and graph-mode quantization.
         Only runs if _test_weight_activation_quantization is True for the test class.
         """
         if not self._test_weight_activation_quantization:
             pytest.skip("Weight/Activation Quantization test not enabled for this model")
 
-        if activation_quantization:
-            pytest.skip("Activation quantization temporarily disabled with eager mode quantization")
+        if (
+            quantization_mode == "eager"
+            and activation_quantization
+            and not self._test_eager_activation_quantization
+        ):
+            pytest.skip("Eager-mode activation quantization test not enabled for this model")
 
         # Same building blocks as `_async_export_model`: load HF ->
         # `quantize_for_export` -> `export_macos_model`. Calling those rather than
@@ -963,8 +974,11 @@ class ForCausalLMTestBase:
         # production, as it had. The asset write is skipped; we only confirm
         # quantize + export produces a non-None AIProgram.
         from coreai_models.export.compression import quantize_for_export
+        from coreai_models.export.externalize import patch_model_for_externalization
         from coreai_models.export.macos import export_macos_model
         from coreai_models.export.pipeline import ExportConfig
+
+        graph_mode = quantization_mode == "graph"
 
         hf_config = transformers.AutoConfig.from_pretrained(self._toy_model_id)
         is_gemma = "gemma" in self._model_class.__name__.lower()
@@ -996,6 +1010,21 @@ class ForCausalLMTestBase:
             if is_gemma
             else "coreai_models.primitives.macos.rms_norm.RMSNorm"
         )
+        moe_switch_linear_spec = {
+            "module_state_spec": {
+                "weight": {
+                    "dtype": "int4",
+                    "qscheme": "symmetric_with_clipping",
+                    "granularity": {
+                        "type": "per_block",
+                        "block_size": [1, 1, 1, 8],
+                        "axis": None,
+                    },
+                },
+            },
+            "op_input_spec": None,
+            "op_output_spec": None,
+        }
         torch_quantization_config = {
             "global_config": {
                 "op_state_spec": weight_qspec_dict,
@@ -1006,9 +1035,16 @@ class ForCausalLMTestBase:
                 "coreai_models.primitives.macos.sdpa.SDPA": None,
                 "coreai_models.primitives.macos.rope.RoPE": None,
                 rms_norm_cls: None,
+                "coreai_models.primitives.macos.switch.SwitchLinear": moe_switch_linear_spec,
             },
-            "execution_mode": "eager",
+            "execution_mode": quantization_mode,
+            "calibrate_activations": activation_quantization,
         }
+
+        def calibration_data_fn() -> list[torch.Tensor]:
+            return [
+                torch.randint(1, hf_config.vocab_size, (1, 16), dtype=torch.int32) for _ in range(2)
+            ]
 
         max_context_length = 4096
         target_dtype = torch.float16
@@ -1028,24 +1064,181 @@ class ForCausalLMTestBase:
                 hf_state_dict_prefix=hf_state_dict_prefix,
             ).eval()
 
-            quantizer_mmap_dir = f"{tmpdir}/quantized"
-            os.makedirs(quantizer_mmap_dir, exist_ok=True)
+            quantizer_mmap_dir: str | None = None
+            # coreai-opt only supports mmap-backed finalization in eager mode
+            if not graph_mode:
+                quantizer_mmap_dir = f"{tmpdir}/quantized"
+                os.makedirs(quantizer_mmap_dir, exist_ok=True)
+
+            externalized_model = None
+            if graph_mode:
+                patch_model_for_externalization(model)
+                externalized_model = model
+
             model = quantize_for_export(
                 model,
                 hf_config,
                 target_dtype,
                 dict(torch_quantization_config),
-                calibration_data_fn=None,
+                calibration_data_fn=calibration_data_fn if activation_quantization else None,
                 mmap_dir=quantizer_mmap_dir,
             )
 
             export_config = ExportConfig(
                 hf_model_id=self._toy_model_id,
                 max_context_length=max_context_length,
+                quantization_mode=quantization_mode,
             )
-            coreai_program = export_macos_model(model, hf_config, export_config)
+            coreai_program = export_macos_model(
+                model, hf_config, export_config, externalized_model=externalized_model
+            )
 
             assert coreai_program is not None, "export_macos_model returned None, conversion failed"
+
+    @pytest.mark.usefixtures("disable_hf_impl_for_coreai")
+    def test_kv_cache_quantization(self) -> None:
+        """Graph-mode export with an INT8 per-tensor quantized KV cache.
+
+        Tests INT8 KV Cache recipe: INT4 per-block weights
+        plus an INT8 per-tensor KV cache applied to the
+        ``mutable_cache_update_and_fetch`` op.
+
+        Saves the program and confirms the exported key/value
+        cache states are INT8.
+        """
+        if not self._test_kv_cache_quantization:
+            pytest.skip("KV cache quantization test not enabled for this model")
+
+        from coreai.authoring import AIModelAsset
+        from coreai.runtime import AIModelAssetMetadata
+
+        from coreai_models._constants import KEY_CACHE_NAME, VALUE_CACHE_NAME
+        from coreai_models.export.compression import quantize_for_export
+        from coreai_models.export.externalize import patch_model_for_externalization
+        from coreai_models.export.macos import export_macos_model
+        from coreai_models.export.pipeline import ExportConfig
+
+        hf_config = transformers.AutoConfig.from_pretrained(self._toy_model_id)
+        is_gemma = "gemma" in self._model_class.__name__.lower()
+        if is_gemma and hasattr(hf_config, "text_config"):
+            hf_config = hf_config.text_config
+
+        # INT4 per-block weights that is the shared base of the `4bit*` presets.
+        weight_qspec_dict = {
+            "weight": {
+                "dtype": "int4",
+                "qscheme": "symmetric_with_clipping",
+                "granularity": {
+                    "type": "per_block",
+                    "block_size": 8,
+                    "axis": 1,
+                },
+            }
+        }
+        rms_norm_cls = (
+            "coreai_models.primitives.macos.rms_norm.RMSNormPlusOne"
+            if is_gemma
+            else "coreai_models.primitives.macos.rms_norm.RMSNorm"
+        )
+        kv_cache_quant_configs = {
+            "mutable_cache_update_and_fetch": {
+                "op_quantizer_config": {
+                    "op_input_spec": {
+                        1: {
+                            "dtype": "int8",
+                            "qscheme": "symmetric",
+                            "granularity": {"type": "per_tensor"},
+                        }
+                    },
+                    "op_output_spec": None,
+                    "op_state_spec": None,
+                },
+            }
+        }
+        torch_quantization_config = {
+            "global_config": {
+                "op_state_spec": weight_qspec_dict,
+                "op_input_spec": None,
+                "op_output_spec": None,
+            },
+            "module_type_configs": {
+                "coreai_models.primitives.macos.sdpa.SDPA": None,
+                "coreai_models.primitives.macos.rope.RoPE": None,
+                rms_norm_cls: None,
+            },
+            # KV cache quantization is graph-mode only.
+            "execution_mode": "graph",
+            "kv_cache_quant_configs": kv_cache_quant_configs,
+            "calibrate_activations": True,
+        }
+
+        def calibration_data_fn() -> list[torch.Tensor]:
+            return [
+                torch.randint(1, hf_config.vocab_size, (1, 16), dtype=torch.int32) for _ in range(3)
+            ]
+
+        max_context_length = 4096
+        target_dtype = torch.float16
+        hf_state_dict_prefix = "language_model." if is_gemma else ""
+        hf_config_attr = "text_config" if is_gemma else None
+
+        def _descriptor_dtype(descriptor: str) -> str:
+            """Pull the dtype token out of a state descriptor string, e.g.
+            ``"NDArray (Int8, 2 x 1 x 32 x 1 x 2048)"`` -> ``"Int8"``."""
+            inside = descriptor[descriptor.index("(") + 1 : descriptor.rindex(")")]
+            return inside.split(",", 1)[0].strip()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            layer_mmap_dir = f"{tmpdir}/layers"
+            os.makedirs(layer_mmap_dir, exist_ok=True)
+            model = self._model_class.from_hf_memory_efficient(
+                self._toy_model_id,
+                max_context_length=max_context_length,
+                target_dtype=target_dtype,
+                mmap_path=layer_mmap_dir,
+                hf_config_attr=hf_config_attr,
+                hf_state_dict_prefix=hf_state_dict_prefix,
+            ).eval()
+
+            patch_model_for_externalization(model)
+            externalized_model = model
+
+            model = quantize_for_export(
+                model,
+                hf_config,
+                target_dtype,
+                dict(torch_quantization_config),
+                calibration_data_fn=calibration_data_fn,
+            )
+
+            export_config = ExportConfig(
+                hf_model_id=self._toy_model_id,
+                max_context_length=max_context_length,
+                quantization_mode="graph",
+            )
+            coreai_program = export_macos_model(
+                model, hf_config, export_config, externalized_model=externalized_model
+            )
+            assert coreai_program is not None, "export_macos_model returned None, conversion failed"
+
+            # KV-specific check: the exported key/value cache states must be INT8.
+            aimodel_path = Path(tmpdir) / "kv_int8.aimodel"
+            coreai_program.save_asset(aimodel_path, AIModelAssetMetadata())
+            summary = AIModelAsset.load(aimodel_path).summary(include_statistics=False)
+
+            functions_with_cache = 0
+            for function_name in summary.function_names:
+                states = dict(summary.function_states(function_name))
+                if KEY_CACHE_NAME not in states or VALUE_CACHE_NAME not in states:
+                    continue
+                functions_with_cache += 1
+                for cache_name in (KEY_CACHE_NAME, VALUE_CACHE_NAME):
+                    dtype = _descriptor_dtype(states[cache_name])
+                    assert "int8" in dtype.lower(), (
+                        f"{function_name}: {cache_name} exported as {dtype!r}, "
+                        "expected INT8 KV cache"
+                    )
+            assert functions_with_cache > 0, "expected at least one function with KV-cache states"
 
 
 """
@@ -1292,3 +1485,90 @@ def assert_layer_counts(
         for op, (expected, actual) in sorted(diff.items()):
             error_lines.append(f"  {op}: expected {expected}, got {actual}")
         raise AssertionError("\n".join(error_lines))
+
+
+def macos_version() -> tuple[int, ...]:
+    """The running macOS version, e.g. ``(27, 0)``; ``()`` when not on macOS."""
+    release = platform.mac_ver()[0] if sys.platform == "darwin" else ""
+    return tuple(int(part) for part in release.split(".")) if release else ()
+
+
+def uses_os_coreai() -> bool:
+    """Whether Core AI runs on the macOS framework rather than the bundled runtime."""
+    import coreai.runtime
+
+    return bool(getattr(coreai.runtime, "_use_os_coreai", False))
+
+
+def skip_os_coreai_below_macos(version: tuple[int, ...], reason: str) -> None:
+    """Skip the calling test on the macOS Core AI framework older than ``version``."""
+    current = macos_version()
+    if uses_os_coreai() and current < version:
+        have, need = ".".join(map(str, current)), ".".join(map(str, version))
+        pytest.skip(f"macOS {have} < {need}: {reason}")
+
+
+MACOS_27_KNOWN_ISSUE = "known issue on macOS 27.x"
+
+
+# Part of the RuntimeError Core AI raises when the Neural Engine refuses to load a program.
+_NEURAL_ENGINE_LOAD_ERROR = "createProgramInstanceForModel"
+
+
+def is_neural_engine_load_error(error: BaseException) -> bool:
+    """Whether ``error`` is the Neural Engine refusing to load a program."""
+    return _NEURAL_ENGINE_LOAD_ERROR in str(error)
+
+
+def _neural_engine_probe_program() -> AIProgram:
+    # Built like test_gemma3_mlp[f16], which Core AI places on the Neural Engine.
+    from coreai_models.models.macos.gemma3_text import MLP as Gemma3MLP
+
+    from .export.exporters.coreai_exporter import CoreaiExporter
+
+    torch.manual_seed(0)
+    model = Gemma3MLP(dim=4, hidden_dim=6).to(torch.float16).eval()
+    return CoreaiExporter().export(model, {"x": torch.randn(2, 2, 4, dtype=torch.float16)})
+
+
+async def _async_load_main(program: AIProgram) -> None:
+    with tempfile.TemporaryDirectory(suffix=".aimodel") as tmpdir:
+        asset = program.save_asset(Path(tmpdir))
+        async with asset.executable() as aimodel:
+            aimodel.load_function("main")
+
+
+def skip_if_neural_engine_refused(error: BaseException) -> None:
+    """Skip the calling test if ``error`` is a Neural Engine load refusal on a machine
+    where the probe is refused too; otherwise return so the caller raises."""
+    if is_neural_engine_load_error(error) and not neural_engine_available():
+        pytest.skip(MACOS_27_KNOWN_ISSUE)
+
+
+def _run_coreai(coroutine: collections.abc.Coroutine[Any, Any, None]) -> None:
+    """``asyncio.run`` for the Core AI compare helpers, with the Neural Engine skip."""
+    try:
+        asyncio.run(coroutine)
+    except RuntimeError as error:
+        skip_if_neural_engine_refused(error)
+        raise
+
+
+@functools.cache
+def neural_engine_available() -> bool:
+    """Whether Core AI can load a program onto the Neural Engine on this machine.
+
+    Loads a tiny f16 Gemma3 MLP, which Core AI places on the Neural Engine.
+    Returns False only when that load is refused; any other error is reported as
+    a warning and treated as available, so the test that hits it still fails
+    with its own error.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        asyncio.run(_async_load_main(_neural_engine_probe_program()))
+    except RuntimeError as error:
+        if is_neural_engine_load_error(error):
+            return False
+        warnings.warn(f"Neural Engine probe failed for another reason: {error}", stacklevel=2)
+    return True

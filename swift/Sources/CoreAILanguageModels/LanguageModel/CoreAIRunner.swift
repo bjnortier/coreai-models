@@ -19,9 +19,11 @@ import Tokenizers
 public struct CoreAIRunner {
     // MARK: - Properties
 
-    private let bundle: LanguageBundle
+    private let bundle: LanguageModelBundle
     private let engineVariant: String?
     private let kvCacheStrategy: KVCacheStrategy
+    private let prefillChunkSizeOverride: Int?
+    private let prefillChunkThresholdOverride: Int?
 
     // MARK: - Initialization
 
@@ -29,41 +31,72 @@ public struct CoreAIRunner {
     public init(
         contentsOf url: URL,
         variant: String? = nil,
-        kvCacheStrategy: KVCacheStrategy = .auto
+        kvCacheStrategy: KVCacheStrategy = .auto,
+        prefillChunkSize: Int? = nil,
+        prefillChunkThreshold: Int? = nil
     ) throws {
         self.init(
-            bundle: try LanguageBundle(at: url),
+            bundle: try LanguageModelBundle(at: url),
             variant: variant,
-            kvCacheStrategy: kvCacheStrategy
+            kvCacheStrategy: kvCacheStrategy,
+            prefillChunkSize: prefillChunkSize,
+            prefillChunkThreshold: prefillChunkThreshold
         )
     }
 
-    /// Creates a runner from a LanguageBundle.
+    /// Creates a runner from a LanguageModelBundle.
     public init(
-        bundle: LanguageBundle,
+        bundle: LanguageModelBundle,
         variant: String? = nil,
-        kvCacheStrategy: KVCacheStrategy = .auto
+        kvCacheStrategy: KVCacheStrategy = .auto,
+        prefillChunkSize: Int? = nil,
+        prefillChunkThreshold: Int? = nil
     ) {
         self.bundle = bundle
         self.engineVariant = variant
         self.kvCacheStrategy = kvCacheStrategy
+        self.prefillChunkSizeOverride = prefillChunkSize
+        self.prefillChunkThresholdOverride = prefillChunkThreshold
     }
 
     // MARK: - Engine Creation
 
     /// Creates an inference engine using auto-detection.
     public func makeInferenceEngine() async throws -> any InferenceEngine {
+        try bundle.modelBundle.validateModelAssets()
+
         let config = makeConfig()
+
+        // A vision-language bundle carries vision (and embedding) assets beside `main`; the factory
+        // builds its engine from all of them.
+        if bundle.modelBundle.kind == .vlm {
+            return try await EngineFactory.createEngine(
+                bundle: bundle,
+                options: EngineOptions(
+                    variant: engineVariant,
+                    kvCacheStrategy: kvCacheStrategy,
+                    prefillChunkSize: prefillChunkSizeOverride ?? bundle.language.prefillChunkSize,
+                    prefillChunkThreshold: prefillChunkThresholdOverride
+                        ?? bundle.language.prefillChunkThreshold,
+                    tensorData: bundle.tensorData))
+        }
+
         let configData = try JSONEncoder().encode(config)
 
-        var options = EngineOptions(kvCacheStrategy: kvCacheStrategy)
-        if let variant = engineVariant {
-            options = EngineOptions(variant: variant, kvCacheStrategy: kvCacheStrategy)
-        }
+        let resolvedChunkSize = prefillChunkSizeOverride ?? bundle.language.prefillChunkSize
+        let resolvedThreshold = prefillChunkThresholdOverride ?? bundle.language.prefillChunkThreshold
+
+        let options = EngineOptions(
+            variant: engineVariant,
+            kvCacheStrategy: kvCacheStrategy,
+            prefillChunkSize: resolvedChunkSize,
+            prefillChunkThreshold: resolvedThreshold,
+            tensorData: bundle.tensorData
+        )
 
         return try await EngineFactory.createEngine(
             config: configData,
-            modelURL: try bundle.requireModelURL(for: ModelBundle.ComponentKey.main),
+            modelURL: try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main),
             options: options
         )
     }
@@ -71,19 +104,8 @@ public struct CoreAIRunner {
     // MARK: - Private Helpers
 
     private func makeConfig() -> ModelConfig {
-        let functionName = bundle.language.functionMap?.name(for: "main") ?? "main"
-        let modelAsset = bundle.modelAssetPath
-        return ModelConfig(
-            name: bundle.name,
-            tokenizer: bundle.tokenizer,
-            vocabSize: bundle.vocabSize,
-            maxContextLength: bundle.maxContextLength,
-            source: ModelSource(
-                hfModelId: bundle.tokenizer,
-                modelDefinition: .pyTorch
-            ),
-            serializedModel: [modelAsset],
-            function: functionName
-        )
+        ModelConfig(
+            bundle: bundle,
+            source: ModelSource(hfModelId: bundle.tokenizer, modelDefinition: .pyTorch))
     }
 }

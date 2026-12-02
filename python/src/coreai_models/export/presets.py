@@ -33,6 +33,7 @@ _TORCH_MODULE_EXCLUSIONS = {
     "coreai_models.primitives.macos.rope.RoPE": None,
     "coreai_models.primitives.macos.rms_norm.RMSNorm": None,
     "coreai_models.primitives.macos.rms_norm.RMSNormPlusOne": None,
+    "coreai_models.primitives.macos.rms_norm.RMSNormGated": None,
 }
 
 # Embedding modules excluded from iOS palettization.
@@ -72,6 +73,123 @@ _TORCH_MODULE_CONFIGS_4BIT = {
     **_TORCH_MOE_SWITCH_LINEAR_4BIT,
 }
 
+# Building blocks for the graph-mode quantization presets.
+
+_INT4_WEIGHT_SPEC = {
+    "weight": {
+        "dtype": "int4",
+        "qscheme": "symmetric_with_clipping",
+        "granularity": {
+            "type": "per_block",
+            "block_size": 32,
+            "axis": 1,
+        },
+    }
+}
+
+
+def _create_per_tensor_symmetric_kv_cache_config(dtype: str) -> dict[str, Any]:
+    """KV-cache buffer quantization config for the fused cache-update op.
+
+    Args:
+        dtype: coreai-opt dtype name the cache buffer is stored in.
+    """
+    return {
+        "mutable_cache_update_and_fetch": {
+            "op_quantizer_config": {
+                "op_input_spec": {
+                    1: {
+                        "dtype": dtype,
+                        "qscheme": "symmetric",
+                        "granularity": {"type": "per_tensor"},
+                    }
+                },
+                "op_output_spec": None,
+                "op_state_spec": None,
+            },
+        }
+    }
+
+
+_INT4_WEIGHT_ONLY_CONFIG_BASE: dict[str, Any] = {
+    "global_config": {
+        "op_state_spec": _INT4_WEIGHT_SPEC,
+        "op_input_spec": None,
+        "op_output_spec": None,
+    },
+    "module_type_configs": _TORCH_MODULE_CONFIGS_4BIT,
+}
+
+# Floating-point (FP8 / FP4) building blocks.
+_FP8_WEIGHT_SPEC = {
+    "weight": {
+        "dtype": "float8_e4m3fn",
+        "qscheme": "symmetric",
+        "granularity": {"type": "per_tensor"},
+    }
+}
+
+# FP4 (e2m1) per-block weight spec
+# Scale used is e8m0
+_FP4_WEIGHT_SPEC = {
+    "weight": {
+        "dtype": "float4_e2m1fn_x2",
+        "qscheme": "symmetric",
+        "granularity": {
+            "type": "per_block",
+            "block_size": 32,
+        },
+    }
+}
+
+_FP8_ACTIVATION_SPEC = {
+    "*": {
+        "dtype": "float8_e4m3fn",
+        "qscheme": "symmetric",
+        "granularity": {"type": "per_tensor"},
+    }
+}
+
+
+def _fp_module_type_configs(
+    weight_spec: dict[str, Any],
+    activation_spec: dict[str, Any],
+) -> dict[str, Any]:
+    """Per-module-type quantization config for the FP presets.
+
+    ``nn.Linear`` (attention/MLP projections and FFN): weight and input-activation quantizated.
+    ``nn.Embedding``: weight-only quantization.
+    ``SDPA``: query (input 0) quantized to FP8 (e4m3) per-tensor.
+
+    Args:
+        weight_spec: ``op_state_spec`` weight config (e.g. ``_FP8_WEIGHT_SPEC``).
+        activation_spec: ``op_input_spec`` activation config for ``nn.Linear``.
+    """
+    return {
+        **_TORCH_MODULE_EXCLUSIONS,
+        "torch.nn.modules.linear.Linear": {
+            "op_state_spec": weight_spec,
+            "op_input_spec": activation_spec,
+            "op_output_spec": None,
+        },
+        "torch.nn.modules.sparse.Embedding": {
+            "op_state_spec": weight_spec,
+            "op_input_spec": None,
+            "op_output_spec": None,
+        },
+        "coreai_models.primitives.macos.sdpa.SDPA": {
+            "op_input_spec": None,
+            "op_output_spec": None,
+            "op_state_spec": None,
+            "module_input_spec": {
+                0: _FP8_ACTIVATION_SPEC["*"],
+                1: None,
+                2: None,
+            },
+        },
+    }
+
+
 MACOS_PRESETS: dict[str, dict[str, Any]] = {
     # ---------------------------------------------------------------
     # No quantization — full precision
@@ -88,25 +206,60 @@ MACOS_PRESETS: dict[str, dict[str, Any]] = {
     "4bit": {
         "torch_quantization_config": {
             "execution_mode": "eager",
-            "global_config": {
-                "op_state_spec": {
-                    "weight": {
-                        "dtype": "int4",
-                        "qscheme": "symmetric_with_clipping",
-                        "granularity": {
-                            "type": "per_block",
-                            "block_size": 32,
-                            "axis": 1,
-                        },
-                    }
-                },
-                "op_input_spec": None,
-                "op_output_spec": None,
-            },
-            "module_type_configs": _TORCH_MODULE_CONFIGS_4BIT,
+            **_INT4_WEIGHT_ONLY_CONFIG_BASE,
         },
         "suffix": "4bit",
         "description": "INT4 symmetric per-block weight quantization (torch pre-export)",
+    },
+    # Same as the above `4bit` preset along with an INT8 per-tensor quantized KV cache.
+    # Note: KV Cache quantization using ``coreai-opt`` requires graph-mode.
+    "4bit_weights_8bit_kv_cache": {
+        "torch_quantization_config": {
+            "execution_mode": "graph",
+            **_INT4_WEIGHT_ONLY_CONFIG_BASE,
+            "kv_cache_quant_configs": _create_per_tensor_symmetric_kv_cache_config("int8"),
+            "calibrate_activations": True,
+        },
+        "suffix": "4bit_weights_8bit_kv_cache",
+        "description": (
+            "INT4 symmetric per-block weight quantization and INT8 per-tensor KV cache (graph mode)"
+        ),
+    },
+    # FP4 (e2m1) per-block weights + FP8 per-tensor
+    # activations into linear projections and FFN + FP8 per-tensor KV cache.
+    "fp4_weights_fp8_activations_fp8_kv_cache": {
+        "torch_quantization_config": {
+            "execution_mode": "graph",
+            "global_config": None,
+            "module_type_configs": _fp_module_type_configs(_FP4_WEIGHT_SPEC, _FP8_ACTIVATION_SPEC),
+            "kv_cache_quant_configs": _create_per_tensor_symmetric_kv_cache_config("float8_e4m3fn"),
+            "calibrate_activations": True,
+        },
+        "suffix": "fp4_weights_fp8_act_fp8_kv_cache",
+        "description": (
+            "FP4 (e2m1) weights, FP8 per-tensor activations into "
+            "linear projections and FFN, FP8 per-tensor KV cache, and the Q, K, "
+            "and V feeding into SDPA quantized to FP8 per-tensor. RoPE and "
+            "normalization stay in full precision."
+        ),
+    },
+    # FP8 (e4m3) per-tensor weights + FP8 per-tensor
+    # activations into linear projections and FFN + FP8 per-tensor KV cache.
+    "fp8_weights_fp8_activations_fp8_kv_cache": {
+        "torch_quantization_config": {
+            "execution_mode": "graph",
+            "global_config": None,
+            "module_type_configs": _fp_module_type_configs(_FP8_WEIGHT_SPEC, _FP8_ACTIVATION_SPEC),
+            "kv_cache_quant_configs": _create_per_tensor_symmetric_kv_cache_config("float8_e4m3fn"),
+            "calibrate_activations": True,
+        },
+        "suffix": "fp8_weights_fp8_act_fp8_kv_cache",
+        "description": (
+            "FP8 (e4m3) per-tensor weights, FP8 per-tensor activations into linear "
+            "projections and FFN, FP8 per-tensor KV cache, and the Q, K, and V "
+            "feeding into SDPA quantized to FP8 per-tensor. RoPE and normalization "
+            "stay in full precision."
+        ),
     },
 }
 
@@ -151,8 +304,10 @@ IOS_PRESETS: dict[str, dict[str, Any]] = {
 DEFAULT_MACOS_COMPRESSION_PRESET = "4bit"
 DEFAULT_IOS_COMPRESSION_PRESET = "4bit_weight_palettized_group32"
 
-# Use a set since both dicts have a "none" preset
-ALL_PRESET_NAMES: list[str] = list(set(MACOS_PRESETS.keys()).union(set(IOS_PRESETS.keys())))
+# Deduplicate through a set since both dicts have a "none" preset, and sort so
+# list_presets() and the "Available:" error message come out in the same order
+# every run (set order varies per process), matching diffusion's list_presets.
+ALL_PRESET_NAMES: list[str] = sorted(set(MACOS_PRESETS).union(IOS_PRESETS))
 
 
 def get_preset(name: str) -> dict[str, Any]:

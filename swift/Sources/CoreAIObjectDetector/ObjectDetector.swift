@@ -19,15 +19,11 @@ public struct ObjectDetector {
     private let logitsOutputName: String
     private let boxesOutputName: String
 
-    /// Loads the `.aimodel` at `path` and initializes a detector.
+    /// Loads the Core AI model at `path` and initializes a detector.
     public init(resourcesAt path: String) async throws {
         let modelURL = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
 
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: modelURL.path, isDirectory: &isDirectory),
-            isDirectory.boolValue,
-            modelURL.pathExtension == "aimodel"
-        else {
+        guard AIModelAsset.isValid(at: modelURL) else {
             throw DetectionRuntimeError.modelNotFound(modelURL.path)
         }
 
@@ -40,19 +36,19 @@ public struct ObjectDetector {
         }
 
         // Discover input names
-        guard let imageInputName = Self.findImageInputName(in: descriptor.inputNames) else {
+        guard let imageInputName = ModelIONameResolver.findImageInputName(in: descriptor.inputNames) else {
             throw DetectionRuntimeError.invalidConfiguration(
                 "Cannot find image input in model. Inputs: \(descriptor.inputNames)"
             )
         }
 
         // Discover output names
-        guard let logitsOutputName = Self.findLogitsOutputName(in: descriptor.outputNames) else {
+        guard let logitsOutputName = ModelIONameResolver.findLogitsOutputName(in: descriptor.outputNames) else {
             throw DetectionRuntimeError.invalidConfiguration(
                 "Cannot find logits output in model. Outputs: \(descriptor.outputNames)"
             )
         }
-        guard let boxesOutputName = Self.findBoxesOutputName(in: descriptor.outputNames) else {
+        guard let boxesOutputName = ModelIONameResolver.findBoxesOutputName(in: descriptor.outputNames) else {
             throw DetectionRuntimeError.invalidConfiguration(
                 "Cannot find boxes output in model. Outputs: \(descriptor.outputNames)"
             )
@@ -309,26 +305,6 @@ public struct ObjectDetector {
         let width = widthExpected < 0 ? parameters.inputWidth : widthExpected
 
         return BatchPlan(batch: imageCount, height: height, width: width)
-    }
-
-    // MARK: - Name Discovery
-
-    static func findImageInputName(in names: [String]) -> String? {
-        names.first {
-            let l = $0.lowercased()
-            return l.contains("pixel") || l.contains("image")
-        }
-    }
-
-    static func findLogitsOutputName(in names: [String]) -> String? {
-        names.first { $0.lowercased().contains("logit") }
-    }
-
-    static func findBoxesOutputName(in names: [String]) -> String? {
-        names.first {
-            let l = $0.lowercased()
-            return l.contains("box")
-        }
     }
 }
 

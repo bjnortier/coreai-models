@@ -6,9 +6,41 @@
 import Accelerate
 import CoreGraphics
 import Foundation
+import ImageIO
 
 /// Shared CGImage conversion utilities for diffusion and other vision pipelines.
 public enum CGImageUtils {
+    /// Load and decode the first image in a file into a `CGImage`. Expands a leading `~`.
+    ///
+    /// Throws `ImagePreprocessorError.loadFailed` when the file cannot be opened or decoded.
+    public static func load(from path: String) throws -> CGImage {
+        try load(from: URL(fileURLWithPath: NSString(string: path).expandingTildeInPath))
+    }
+
+    /// Load and decode the first image at `url` into a `CGImage`.
+    ///
+    /// Throws `ImagePreprocessorError.loadFailed` when the file cannot be opened or decoded.
+    public static func load(from url: URL) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw ImagePreprocessorError.loadFailed(url)
+        }
+        return image
+    }
+
+    /// Decode the first image in `data` (any format ImageIO reads) into a `CGImage`.
+    ///
+    /// Throws `ImagePreprocessorError.decodeFailed` when the data cannot be decoded.
+    public static func load(data: Data) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw ImagePreprocessorError.decodeFailed
+        }
+        return image
+    }
+
     /// Resize a CGImage to `side × side` using CGContext with high-quality interpolation.
     public static func resize(_ image: CGImage, to side: Int) -> CGImage? {
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),

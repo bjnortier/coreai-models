@@ -80,6 +80,12 @@ public struct MockTokenizer: Tokenizer, Sendable {
     }
 
     public func convertIdToToken(_ id: Int) -> String? {
+        if !vocab.isEmpty {
+            for (token, tokenId) in vocab where tokenId == id {
+                return token
+            }
+            return nil
+        }
         guard (0...255).contains(id) else { return nil }
         return String(decoding: [UInt8(id)], as: UTF8.self)
     }
@@ -128,6 +134,100 @@ public struct MockTokenizer: Tokenizer, Sendable {
     public func applyChatTemplate(messages: [[String: String]]) throws -> [Int] {
         let combined = messages.compactMap { $0["content"] }.joined(separator: " ")
         return encode(text: combined)
+    }
+}
+
+// MARK: - Capturing Tokenizer
+
+/// Wraps a `MockTokenizer` and records the `messages`/`tools` passed to
+/// `applyChatTemplate(messages:tools:)`, so tests can inspect what a caller built.
+/// A class so the nonmutating protocol method can store into it.
+public final class CapturingTokenizer: Tokenizer, @unchecked Sendable {
+    public var capturedMessages: [Message] = []
+    public var capturedTools: [ToolSpec]?
+    public var capturedAdditionalContext: [String: any Sendable]?
+
+    private let inner: MockTokenizer
+
+    public init(vocab: [String: Int] = [:]) {
+        inner = MockTokenizer(vocab: vocab)
+    }
+
+    public var bosToken: String? { inner.bosToken }
+    public var bosTokenId: Int? { inner.bosTokenId }
+    public var eosToken: String? { inner.eosToken }
+    public var eosTokenId: Int? { inner.eosTokenId }
+    public var unknownToken: String? { inner.unknownToken }
+    public var unknownTokenId: Int? { inner.unknownTokenId }
+
+    public func convertTokenToId(_ token: String) -> Int? { inner.convertTokenToId(token) }
+    public func convertIdToToken(_ id: Int) -> String? { inner.convertIdToToken(id) }
+    public func convertTokensToIds(_ tokens: [String]) -> [Int?] { inner.convertTokensToIds(tokens) }
+    public func convertIdsToTokens(_ ids: [Int]) -> [String?] { inner.convertIdsToTokens(ids) }
+
+    public func encode(text: String) -> [Int] { inner.encode(text: text) }
+    public func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        inner.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+    public func callAsFunction(_ text: String, addSpecialTokens: Bool) -> [Int] {
+        inner.callAsFunction(text, addSpecialTokens: addSpecialTokens)
+    }
+    public func decode(tokens: [Int]) -> String { inner.decode(tokens: tokens) }
+    public func decode(tokens: [Int], skipSpecialTokens: Bool) -> String {
+        inner.decode(tokens: tokens, skipSpecialTokens: skipSpecialTokens)
+    }
+    public func tokenize(text: String) -> [String] { inner.tokenize(text: text) }
+
+    public func applyChatTemplate(messages: [Message]) throws -> [Int] {
+        try inner.applyChatTemplate(messages: messages)
+    }
+
+    /// The captured overload: records `messages`/`tools` and returns a fixed token.
+    public func applyChatTemplate(messages: [Message], tools: [ToolSpec]?) throws -> [Int] {
+        capturedMessages = messages
+        capturedTools = tools
+        return [1]
+    }
+
+    /// Captured overload for callers that thread reasoning kwargs through
+    /// `additionalContext` (the FM executor's makeTokens path).
+    public func applyChatTemplate(
+        messages: [Message], tools: [ToolSpec]?, additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        capturedMessages = messages
+        capturedTools = tools
+        capturedAdditionalContext = additionalContext
+        return [1]
+    }
+
+    public func applyChatTemplate(messages: [Message], chatTemplate: ChatTemplateArgument) throws -> [Int] {
+        try inner.applyChatTemplate(messages: messages, chatTemplate: chatTemplate)
+    }
+
+    public func applyChatTemplate(messages: [Message], chatTemplate: String) throws -> [Int] {
+        try inner.applyChatTemplate(messages: messages, chatTemplate: chatTemplate)
+    }
+
+    public func applyChatTemplate(
+        messages: [Message], chatTemplate: ChatTemplateArgument?, addGenerationPrompt: Bool,
+        truncation: Bool, maxLength: Int?, tools: [ToolSpec]?
+    ) throws -> [Int] {
+        try inner.applyChatTemplate(
+            messages: messages, chatTemplate: chatTemplate, addGenerationPrompt: addGenerationPrompt,
+            truncation: truncation, maxLength: maxLength, tools: tools)
+    }
+
+    public func applyChatTemplate(
+        messages: [Message], chatTemplate: ChatTemplateArgument?, addGenerationPrompt: Bool,
+        truncation: Bool, maxLength: Int?, tools: [ToolSpec]?, additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        try inner.applyChatTemplate(
+            messages: messages, chatTemplate: chatTemplate, addGenerationPrompt: addGenerationPrompt,
+            truncation: truncation, maxLength: maxLength, tools: tools, additionalContext: additionalContext)
+    }
+
+    public func applyChatTemplate(messages: [[String: String]]) throws -> [Int] {
+        try inner.applyChatTemplate(messages: messages)
     }
 }
 

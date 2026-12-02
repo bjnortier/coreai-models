@@ -34,4 +34,5 @@ python/.venv/
 
 # Local artifacts
 exports/
-*.jpeg
+/*.jpeg
+/*.png

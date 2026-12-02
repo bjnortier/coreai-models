@@ -25,7 +25,7 @@ public struct EngineFactory: Sendable {
     ///
     /// - Parameters:
     ///   - config: The JSON model configuration as raw data.
-    ///   - modelURL: The location of the CoreAI model asset (`.aimodel` or `.aimodelc`).
+    ///   - modelURL: The location of the Core AI model.
     ///   - options: The engine options, including an optional variant override and KV cache
     ///     settings. Defaults to a value with auto-detection enabled and the `.auto` KV cache
     ///     strategy.
@@ -51,9 +51,13 @@ public struct EngineFactory: Sendable {
         CLILogger.log("  - structure: \(preparedModel.structure.description)")
 
         // Step 3: Resolve variant with structure detection
+        let takesAttentionMask =
+            preparedModel.model.functionDescriptor(for: parsedConfig.function)?.inputNames
+            .contains(where: InputLayout.knownAttnMaskNames.contains) ?? false
         let variant = try resolveVariant(
             override: options.variant,
-            detectedStructure: preparedModel.structure
+            detectedStructure: preparedModel.structure,
+            takesAttentionMask: takesAttentionMask
         )
 
         CLILogger.log("  - resolved variant: \(variant.rawValue)")
@@ -68,6 +72,158 @@ public struct EngineFactory: Sendable {
         )
     }
 
+    // MARK: - Bundle-Aware Construction
+
+    /// Creates an inference engine from a parsed language bundle.
+    ///
+    /// Handles bundles that ship more than one asset. A vision-language bundle (`kind == .vlm`)
+    /// carries a vision component and a `main` decoder, plus an embedding component when
+    /// `vision.token_merge` is `separate_embedding`. That field decides the engine:
+    /// `CoreAISequentialEngine` for `separate_embedding` (and bundles that predate the field), the
+    /// static-shape engine for `decoder_gather`. A variant override must name that engine
+    /// (`coreai-sequential` or `static-shape`). Every other kind resolves its `main` asset and hands
+    /// off to ``createEngine(config:modelURL:options:)``.
+    ///
+    /// - Parameters:
+    ///   - bundle: The parsed language bundle (LLM or VLM).
+    ///   - options: Engine options; chunking overrides are applied here so the engine receives an
+    ///     already-resolved config.
+    /// - Returns: A configured inference engine.
+    public static func createEngine(
+        bundle: LanguageModelBundle,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> any InferenceEngine {
+        try bundle.modelBundle.validateModelAssets()
+
+        let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+
+        if bundle.modelBundle.kind == .vlm {
+            guard let visionConfig = bundle.visionConfig else {
+                throw InferenceRuntimeError.invalidArgument(
+                    "VLM bundle missing 'vision' config in metadata.json")
+            }
+            try validateVLMVariant(options.variant, tokenMerge: visionConfig.tokenMerge)
+            switch visionConfig.tokenMerge {
+            case .decoderGather:
+                return try await makeStaticShapeVLMEngine(
+                    bundle: bundle, languageModelURL: languageModelURL, options: options)
+            case .separateEmbedding:
+                return try await makeVLMEngine(
+                    bundle: bundle, languageModelURL: languageModelURL, options: options)
+            }
+        }
+
+        // The bundle knows its own sidecars; assets passed explicitly still win.
+        let options = options.mergingTensorData(bundle.tensorData)
+
+        // Standard single-asset LLM: build the config and delegate to the asset/URL path.
+        let engineConfig = ModelConfig(bundle: bundle)
+        let configData = try JSONEncoder().encode(engineConfig)
+        return try await createEngine(config: configData, modelURL: languageModelURL, options: options)
+    }
+
+    /// Assemble the VLM config from a bundle, applying chunking overrides to the base config.
+    ///
+    /// Applies chunking overrides for the VLM path the same way `selectEngine` does for the text
+    /// path. Split out from `makeVLMEngine` so the config assembly can be unit-tested on its own.
+    static func makeVLMConfig(
+        bundle: LanguageModelBundle,
+        languageModelURL: URL,
+        options: EngineOptions
+    ) throws -> VLMModelConfig {
+        guard let visionConfig = bundle.visionConfig else {
+            throw InferenceRuntimeError.invalidArgument(
+                "VLM bundle missing 'vision' config in metadata.json")
+        }
+        var baseConfig = ModelConfig(
+            name: bundle.name,
+            tokenizer: bundle.tokenizer,
+            vocabSize: bundle.vocabSize,
+            maxContextLength: bundle.maxContextLength,
+            serializedModel: [languageModelURL.path],
+            function: bundle.language.functionMap?.name(for: "main") ?? "main"
+        )
+        baseConfig.states = bundle.language.states
+        baseConfig.applyChunkingOverrides(
+            prefillChunkSize: options.prefillChunkSize,
+            prefillChunkThreshold: options.prefillChunkThreshold
+        )
+        return VLMModelConfig(base: baseConfig, visionConfig: visionConfig)
+    }
+
+    /// Build the static-shape engine with a vision encoder, for a ladder VLM whose decoder
+    /// embeds tokens itself (no `embedding` component).
+    private static func makeStaticShapeVLMEngine(
+        bundle: LanguageModelBundle,
+        languageModelURL: URL,
+        options: EngineOptions
+    ) async throws -> any InferenceEngine {
+        guard let visionConfig = bundle.visionConfig else {
+            throw InferenceRuntimeError.invalidArgument(
+                "VLM bundle missing 'vision' config in metadata.json")
+        }
+        let visionModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.vision)
+
+        CLILogger.log("EngineFactory: Creating static-shape vision-language engine for \(bundle.name)")
+
+        return try await StaticShapeEngine(
+            configuration: ModelConfig(bundle: bundle),
+            modelURL: languageModelURL,
+            tensorData: options.mergingTensorData(bundle.tensorData).tensorData,
+            visionModelURL: visionModelURL,
+            visionConfig: visionConfig
+        )
+    }
+
+    /// Build `CoreAISequentialEngine` for a separate-embedding VLM: assemble the config, prepare the three components, and construct the engine with its vision
+    /// components. Components are prepared one at a time to keep Core AI specialization stable.
+    private static func makeVLMEngine(
+        bundle: LanguageModelBundle,
+        languageModelURL: URL,
+        options: EngineOptions
+    ) async throws -> any InferenceEngine {
+        let vlmConfig = try makeVLMConfig(
+            bundle: bundle, languageModelURL: languageModelURL, options: options)
+
+        let visionModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.vision)
+        let embeddingModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.embedding)
+
+        CLILogger.log("EngineFactory: Creating vision-language engine for \(bundle.name)")
+
+        // Prepare one at a time to keep Core AI specialization stable.
+        let visionModel = try await PreparedModel.prepare(at: visionModelURL)
+        let embedModel = try await PreparedModel.prepare(at: embeddingModelURL)
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+
+        return try await CoreAISequentialEngine(
+            config: vlmConfig.base,
+            preparedModel: llmModel,
+            options: options,
+            vision: CoreAISequentialEngine.VisionComponents(
+                visionModel: visionModel, embedModel: embedModel, visionConfig: vlmConfig.visionConfig)
+        )
+    }
+
+    /// Checks the variant override for a VLM. Each token-merge mode runs on one engine: a
+    /// separate-embedding VLM on `coreai-sequential`, a decoder-gather VLM on `static-shape`.
+    /// Auto-detection and that engine's variant pass; any other variant throws
+    /// `unsupportedEngineVariant`.
+    static func validateVLMVariant(_ override: String?, tokenMerge: VisionTokenMerge) throws {
+        guard let override, override != "auto", override != "default" else {
+            return
+        }
+        guard let variant = Variant(rawValue: override) else {
+            throw InferenceRuntimeError.unsupportedEngineVariant(
+                "Unknown variant '\(override)'. Valid: auto, coreai-sequential, coreai-pipelined, static-shape")
+        }
+        let supported: Variant = tokenMerge == .separateEmbedding ? .sequential : .staticShape
+        guard variant == supported else {
+            throw InferenceRuntimeError.unsupportedEngineVariant(
+                "Variant '\(override)' does not run \(tokenMerge.rawValue) vision-language models; "
+                    + "use \(supported.rawValue)")
+        }
+    }
+
     // MARK: - Config Parsing
 
     /// Parsed config container for engine selection.
@@ -78,6 +234,8 @@ public struct EngineFactory: Sendable {
         let tokenizer: String
         let function: String
         let modelDefinition: ModelSource.ModelDefinition
+        let overrides: LanguageOverrides?
+        let states: [String: StateKind]?
     }
 
     /// Parses config data using the unified config handler.
@@ -89,23 +247,32 @@ public struct EngineFactory: Sendable {
             maxContextLength: config.maxContextLength,
             tokenizer: config.tokenizer,
             function: config.function,
-            modelDefinition: config.resolvedModelDefinition
+            modelDefinition: config.resolvedModelDefinition,
+            overrides: config.overrides,
+            states: config.states
         )
     }
 
     // MARK: - Variant Resolution
 
     /// Resolves the engine variant based on override or auto-detection.
-    private static func resolveVariant(
+    ///
+    /// `takesAttentionMask` is true when the graph has an `attn_mask` input. Auto-detection picks
+    /// `.sequential` for a dynamic graph with one. Throws `unsupportedEngineVariant` for an unknown
+    /// or incompatible override, including `coreai-pipelined` on a dynamic graph with an `attn_mask`
+    /// input.
+    // Internal for EngineSupportTests.
+    static func resolveVariant(
         override: String?,
-        detectedStructure: ModelStructure
+        detectedStructure: ModelStructure,
+        takesAttentionMask: Bool = false
     ) throws -> Variant {
         // Handle nil, "auto", or "default" as auto-detection
         guard let overrideStr = override,
             overrideStr != "auto",
             overrideStr != "default"
         else {
-            return autoDetectVariant(structure: detectedStructure)
+            return autoDetectVariant(structure: detectedStructure, takesAttentionMask: takesAttentionMask)
         }
 
         // Parse override string to variant
@@ -118,7 +285,8 @@ public struct EngineFactory: Sendable {
         // Validate compatibility and warn if mismatch
         let (isCompatible, warning) = checkVariantCompatibility(
             variant: variant,
-            structure: detectedStructure
+            structure: detectedStructure,
+            takesAttentionMask: takesAttentionMask
         )
 
         if let warning = warning {
@@ -128,6 +296,7 @@ public struct EngineFactory: Sendable {
         if !isCompatible {
             throw InferenceRuntimeError.unsupportedEngineVariant(
                 "Variant '\(overrideStr)' incompatible with model structure"
+                    + (warning.map { ": \($0)" } ?? "")
             )
         }
 
@@ -136,13 +305,14 @@ public struct EngineFactory: Sendable {
 
     /// Auto-detects the optimal variant based on model structure.
     private static func autoDetectVariant(
-        structure: ModelStructure
+        structure: ModelStructure,
+        takesAttentionMask: Bool
     ) -> Variant {
         switch structure {
         case .chunkedStatic:
             return .staticShape
         case .dynamic:
-            return .pipelined
+            return takesAttentionMask ? .sequential : .pipelined
         default:
             // EngineFactory drives LLM engines only
             preconditionFailure(
@@ -154,9 +324,12 @@ public struct EngineFactory: Sendable {
     /// Checks if a variant override is compatible with the model structure.
     private static func checkVariantCompatibility(
         variant: Variant,
-        structure: ModelStructure
+        structure: ModelStructure,
+        takesAttentionMask: Bool
     ) -> (compatible: Bool, warning: String?) {
         switch (variant, structure) {
+        case (.pipelined, .dynamic) where takesAttentionMask:
+            return (false, "Core AI pipelined variant does not take an attn_mask input; use coreai-sequential")
         case (.staticShape, .dynamic):
             return (false, "Static-shape variant requires chunked static model (extend_* functions)")
         case (.pipelined, .chunkedStatic):
@@ -185,7 +358,7 @@ public struct EngineFactory: Sendable {
         modelURL: URL,
         options: EngineOptions
     ) async throws -> any InferenceEngine {
-        let modelConfig = ModelConfig(
+        var modelConfig = ModelConfig(
             name: config.name,
             tokenizer: config.tokenizer,
             vocabSize: config.vocabSize,
@@ -195,15 +368,24 @@ public struct EngineFactory: Sendable {
                 modelDefinition: config.modelDefinition
             ),
             serializedModel: [modelURL.lastPathComponent],
-            function: config.function
+            function: config.function,
+            overrides: config.overrides,
+            states: config.states
+        )
+
+        modelConfig.applyChunkingOverrides(
+            prefillChunkSize: options.prefillChunkSize,
+            prefillChunkThreshold: options.prefillChunkThreshold
         )
 
         switch variant {
         case .staticShape:
+            // Model-specific inputs and states are handled inside the engine.
             CLILogger.log("Creating static-shape engine")
             return try await StaticShapeEngine(
                 configuration: modelConfig,
-                preparedModel: preparedModel
+                preparedModel: preparedModel,
+                tensorData: options.tensorData
             )
 
         case .sequential:
@@ -232,7 +414,7 @@ public struct EngineOptions: Sendable {
     ///
     /// When `nil`, the factory selects a variant from the model's structure. Set this to
     /// `"coreai-sequential"`, `"coreai-pipelined"`, or `"static-shape"` to bypass auto-detection.
-    public let variant: String?
+    public var variant: String?
 
     /// The strategy that determines how the engine sizes the KV cache.
     ///
@@ -242,7 +424,7 @@ public struct EngineOptions: Sendable {
     /// - Important: Avoid `.fixedSize` unless you need a known upper bound. It pre-allocates the
     ///   cache at the full `maxContextLength`, which can consume several gigabytes on long-context
     ///   models and slows each decoding step because every iteration operates on the full-size KV.
-    public let kvCacheStrategy: KVCacheStrategy
+    public var kvCacheStrategy: KVCacheStrategy
 
     /// The KV cache size in tokens that overrides the strategy's default.
     ///
@@ -252,7 +434,71 @@ public struct EngineOptions: Sendable {
     /// - `.fixedSize`: the total capacity, capped at `maxContextLength`.
     /// - `.growing`: the initial capacity, which grows up to `maxContextLength`.
     /// - `.chunked`: the window size.
-    public let kvCacheSize: Int?
+    public var kvCacheSize: Int?
+
+    /// Override for the prefill chunk size (tokens per chunk).
+    /// When set, takes precedence over model metadata and engine defaults.
+    public var prefillChunkSize: Int?
+
+    /// Override for the chunk threshold (minimum prompt tokens to trigger chunking).
+    /// When set, takes precedence over model metadata and engine defaults.
+    public var prefillChunkThreshold: Int?
+
+    /// Tensor data the bundle ships alongside the model, for weights too large to bake
+    /// into the graph, keyed by the role name under `auxiliary_assets` in `metadata.json` (see
+    /// ``TensorDataKey``). A role absent here is data the bundle does not ship.
+    public var tensorData: [String: URL]
+
+    /// Bytes the engine may keep of earlier prompts' state, so a later prompt that starts the same way
+    /// restores that prefix rather than computing it again; zero turns this off.
+    ///
+    /// The engine keeps the KV of every full chunk of tokens it has processed, keyed by the exact
+    /// tokens before it, and on a model with recurrent state a snapshot of that state at chunk
+    /// boundaries, dropping the least recently used when the budget is spent. A second conversation
+    /// sharing a system prompt, or a turn that edits an earlier one, then starts from the deepest chunk
+    /// it shares. Off by default; ``suggestedPrefixCacheBytes`` suits a server.
+    ///
+    /// Only the pipelined engine keeps one, and only for a model whose state it can copy (not one with
+    /// a sliding-window ring); every other engine ignores this. ``InferenceEngine/prefixCacheEnabled``
+    /// says whether an engine took it. On a model with recurrent state, prefill also holds the snapshots
+    /// it has taken until the reply is out, up to half this again.
+    public var prefixCacheBytes: Int
+
+    /// 1 GiB, what llm-server keeps unless told otherwise.
+    public static let suggestedPrefixCacheBytes = 1 << 30
+
+    /// Bytes of disk the prefix cache may also use, in ``prefixCacheDirectory``; zero, the default,
+    /// keeps it in memory only.
+    ///
+    /// Chunks the cache takes in memory are also written to disk, in the background, as far as this
+    /// budget allows, and a prompt that runs past what memory holds reads the next chunks back from there. So this may be larger
+    /// than ``prefixCacheBytes``, and a restarted engine reuses what an earlier one computed. Needs
+    /// ``prefixCacheBytes`` and ``prefixCacheDirectory`` too: chunks reach the KV cache through memory.
+    /// Without either, creating the engine throws. Setting this back to zero leaves the files in
+    /// ``prefixCacheDirectory`` where they are, for a later engine with a disk budget to use; nothing
+    /// deletes them but that engine's own eviction and the system's clearing of its caches directory.
+    public var prefixCacheDiskBytes: Int
+
+    /// Where the prefix cache keeps its files: a directory for this model alone, such as
+    /// ``defaultPrefixCacheDirectory(forModelAt:)``. Nil keeps the cache in memory only.
+    ///
+    /// One process at a time: an engine that finds the directory in use by another runs without a disk
+    /// tier, and logs it.
+    public var prefixCacheDirectory: URL?
+
+    /// A directory for the prefix cache of the model at `modelURL`, under the user's caches directory.
+    ///
+    /// Named by the model's folder and a digest of its path and its files' sizes and modification
+    /// dates, so a model exported again starts afresh rather than reuse another's state.
+    public static func defaultPrefixCacheDirectory(forModelAt modelURL: URL) -> URL? {
+        PrefixCacheStore.defaultDirectory(forModelAt: modelURL)
+    }
+
+    /// Well-known `assets` roles for tensor data.
+    public enum TensorDataKey {
+        /// INT8 per-layer embeddings table (`*_ple.safetensors`).
+        public static let perLayerEmbeddings = "per_layer_embeddings"
+    }
 
     /// Creates an options value with the variant and KV cache settings you specify.
     ///
@@ -262,14 +508,32 @@ public struct EngineOptions: Sendable {
     ///   - kvCacheStrategy: The KV cache allocation strategy. Defaults to `.auto`.
     ///   - kvCacheSize: The KV cache size in tokens, or `nil` to use the strategy's default size.
     ///     Defaults to `nil`.
+    ///   - prefillChunkSize: Tokens per prefill chunk, or `nil` to use model/engine default.
+    ///   - prefillChunkThreshold: Minimum prompt tokens to trigger chunking, or `nil` for default.
+    ///   - tensorData: Tensor data URLs keyed by `auxiliary_assets` role. Defaults to empty.
+    ///   - prefixCacheBytes: Bytes of earlier prompts' state to keep. Defaults to zero, off.
+    ///   - prefixCacheDiskBytes: Bytes of disk the prefix cache may also use. Defaults to zero, off.
+    ///   - prefixCacheDirectory: Where the prefix cache keeps its files. Defaults to nil, none.
     public init(
         variant: String? = nil,
         kvCacheStrategy: KVCacheStrategy = .auto,
-        kvCacheSize: Int? = nil
+        kvCacheSize: Int? = nil,
+        prefillChunkSize: Int? = nil,
+        prefillChunkThreshold: Int? = nil,
+        tensorData: [String: URL] = [:],
+        prefixCacheBytes: Int = 0,
+        prefixCacheDiskBytes: Int = 0,
+        prefixCacheDirectory: URL? = nil
     ) {
         self.variant = variant
         self.kvCacheStrategy = kvCacheStrategy
         self.kvCacheSize = kvCacheSize
+        self.prefillChunkSize = prefillChunkSize
+        self.prefillChunkThreshold = prefillChunkThreshold
+        self.tensorData = tensorData
+        self.prefixCacheBytes = prefixCacheBytes
+        self.prefixCacheDiskBytes = prefixCacheDiskBytes
+        self.prefixCacheDirectory = prefixCacheDirectory
     }
 
     /// Returns the KV cache size in tokens that the engine uses for a given context length.
@@ -287,11 +551,19 @@ public struct EngineOptions: Sendable {
         }
         return kvCacheStrategy.defaultSize(maxContextLength: maxContextLength)
     }
+
+    /// These options over a bundle's own tensor data: an entry given here wins over the bundle's,
+    /// and every other option carries over unchanged.
+    public func mergingTensorData(_ base: [String: URL]) -> EngineOptions {
+        var merged = self
+        merged.tensorData = base.merging(tensorData) { _, explicit in explicit }
+        return merged
+    }
 }
 
 extension EngineFactory {
     /// Determines the appropriate engine variant based on model structure.
-    private enum Variant: String, Sendable, CaseIterable {
+    enum Variant: String, Sendable, CaseIterable {
         /// Core AI sequential engine (clean public API rewrite)
         case sequential = "coreai-sequential"
 

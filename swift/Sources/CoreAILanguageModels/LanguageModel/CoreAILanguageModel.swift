@@ -40,17 +40,25 @@ public struct CoreAILanguageModel: LanguageModel {
     private let url: URL
     private let variant: String?
     private let kvCacheStrategy: KVCacheStrategy
+    private let prefillChunkSizeConfig: Int?
+    private let prefillChunkThresholdConfig: Int?
     fileprivate let samplingConfig: SamplingConfiguration
-    fileprivate let bundle: LanguageBundle
+    fileprivate let bundle: LanguageModelBundle
     fileprivate let tokenizer: any Tokenizer
-    fileprivate let thinkingMarkers: (open: String, close: String)
-    fileprivate let toolCallMarkers: (open: String, close: String)?
+    fileprivate let thinkingFormat: ThinkTagParser.Format
+    fileprivate let toolCallDetection: ToolCallDetection?
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
     fileprivate let resources: ModelResources
-    /// All EOS-like token IDs beyond the tokenizer's main `eosTokenId` — e.g.
-    /// Gemma's `<end_of_turn>`, read from tokenizer_config.json at init.
-    fileprivate let additionalEosTokenIds: [Int32]
+    /// All EOS-like token IDs beyond the tokenizer's main `eosTokenId`, resolved at init: the
+    /// turn-ending IDs the tokenizer files mark (e.g. Gemma's `<end_of_turn>`), the bundle's
+    /// `eos_token_ids` minus the main `eosTokenId` (e.g. Gemma 4's `<|tool_response>`), and this
+    /// model's agentic `<|eot|>` when present. The base-vocab `<|im_end|>` is not stored here;
+    /// `runtimeStopTokens` adds it at generation time.
+    fileprivate let additionalEosTokenIds: Set<Int32>
+    /// Most whitespace characters allowed between two JSON tokens in schema-guided generation from
+    /// this model; nil when unlimited.
+    fileprivate let maxWhitespaceCount: Int?
 
     // MARK: - Protocol Requirements
 
@@ -71,7 +79,9 @@ public struct CoreAILanguageModel: LanguageModel {
             kvCacheStrategy: kvCacheStrategy,
             modelIdentifier: bundle.name,
             samplingConfig: samplingConfig,
-            vocabSize: bundle.vocabSize
+            vocabSize: bundle.vocabSize,
+            prefillChunkSize: prefillChunkSizeConfig,
+            prefillChunkThreshold: prefillChunkThresholdConfig
         )
     }
 
@@ -87,27 +97,41 @@ public struct CoreAILanguageModel: LanguageModel {
     /// - Parameter url: URL to the model bundle directory.
     /// - Parameter mode: When to load the engine. Defaults to `.lazy`. With
     ///   `.eager`, the tokenizer and engine load concurrently
-    /// - Parameter variant: Engine variant override (e.g. "coreai-sequential",
-    ///   "ane"). Nil for auto-detect from model structure.
+    /// - Parameter variant: Engine variant override: "coreai-sequential", "coreai-pipelined" or
+    ///   "static-shape". Nil for auto-detect from model structure.
     /// - Parameter kvCacheStrategy: KV cache memory strategy. Defaults to
     ///   `.auto` (256-token initial size for dynamic models). Pass
     ///   `.fixedSize` to pre-allocate at full `maxContextLength`.
+    /// - Parameter prefillChunkSize: Tokens per prefill chunk, or `nil`
+    ///   to use the model metadata or engine default.
+    /// - Parameter prefillChunkThreshold: Minimum prompt tokens to trigger
+    ///   chunking, or `nil` to use the model metadata or engine default.
+    /// - Parameter maxWhitespaceCount: Most whitespace characters the grammar allows between
+    ///   two JSON tokens during schema-guided generation. Defaults to
+    ///   ``ConstrainedGenerationSession/defaultMaxWhitespaceCount``; `nil` for no limit. The limit
+    ///   ends a model that keeps choosing whitespace after the last value, and does not change
+    ///   output that stays within it.
     /// - Throws: If the asset bundle is invalid or the tokenizer fails to load.
     ///   With `.eager`, also throws on engine-creation failure.
     public init(
         resourcesAt url: URL,
         mode: LoadMode = .lazy,
         variant: String? = nil,
-        kvCacheStrategy: KVCacheStrategy = .auto
+        kvCacheStrategy: KVCacheStrategy = .auto,
+        prefillChunkSize: Int? = nil,
+        prefillChunkThreshold: Int? = nil,
+        maxWhitespaceCount: Int? = ConstrainedGenerationSession.defaultMaxWhitespaceCount
     ) async throws {
-        let bundle = try LanguageBundle(at: url)
+        let bundle = try LanguageModelBundle(at: url)
         let configuration = CoreAIExecutor.Configuration(
             url: url,
             variant: variant,
             kvCacheStrategy: kvCacheStrategy,
             modelIdentifier: bundle.name,
             samplingConfig: .greedy,
-            vocabSize: bundle.vocabSize
+            vocabSize: bundle.vocabSize,
+            prefillChunkSize: prefillChunkSize,
+            prefillChunkThreshold: prefillChunkThreshold
         )
         let resources = ModelResources.shared(for: configuration)
 
@@ -115,44 +139,57 @@ public struct CoreAILanguageModel: LanguageModel {
             if mode == .eager { try await resources.loadResources() }
         }()
 
-        let tokenizerLoadSpan = InstrumentsProfiler.beginTokenizerLoad(id: bundle.tokenizer)
-        let tokenizer = try await bundle.loadTokenizer()
-        tokenizerLoadSpan.end()
+        let tokenizer = try await InstrumentsProfiler.profile(
+            InstrumentsProfiler.beginTokenizerLoad(id: bundle.tokenizer)
+        ) {
+            try await bundle.loadTokenizer()
+        }
 
         try await engineLoad
         self.init(
             configuration: configuration, bundle: bundle, tokenizer: tokenizer,
-            resources: resources)
+            resources: resources, maxWhitespaceCount: maxWhitespaceCount)
     }
 
     private init(
         configuration: CoreAIExecutor.Configuration,
-        bundle: LanguageBundle,
+        bundle: LanguageModelBundle,
         tokenizer: any Tokenizer,
-        resources: ModelResources
+        resources: ModelResources,
+        maxWhitespaceCount: Int?
     ) {
-        let toolCallMarkers = CoreAIExecutor.detectToolCallMarkers(using: tokenizer)
+        let toolCallDetection = detectToolCallFormat(using: tokenizer)
+        let thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.url = configuration.url
         self.variant = configuration.variant
         self.kvCacheStrategy = configuration.kvCacheStrategy
+        self.prefillChunkSizeConfig = configuration.prefillChunkSize
+        self.prefillChunkThresholdConfig = configuration.prefillChunkThreshold
         self.samplingConfig = configuration.samplingConfig
         self.bundle = bundle
         self.tokenizer = tokenizer
-        self.thinkingMarkers = CoreAIExecutor.detectThinkingMarkers(using: tokenizer)
-        self.toolCallMarkers = toolCallMarkers
-        self.supportsToolCalling = toolCallMarkers != nil
-        self.supportsReasoning =
-            tokenizer.convertTokenToId("<think>") != nil
-            || tokenizer.convertTokenToId("<|reasoning_start|>") != nil
+        self.thinkingFormat = thinkingFormat
+        self.toolCallDetection = toolCallDetection
+        self.supportsToolCalling = toolCallDetection != nil
+        self.supportsReasoning = {
+            switch thinkingFormat {
+            case .agentic: return true
+            case .tagPair(let open, _): return tokenizer.vocabContains(open)
+            }
+        }()
         self.resources = resources
-        // Read additional stop token IDs from tokenizer_config.json (e.g. Gemma's
-        // <end_of_turn>). Empty when the bundle has no tokenizer directory.
-        if let tokenizerDir = bundle.tokenizerPath {
-            self.additionalEosTokenIds = LanguageConfig.additionalStopTokenIds(
-                from: tokenizerDir, tokenizer: tokenizer)
-        } else {
-            self.additionalEosTokenIds = []
+        // Config-derived turn-end IDs: the tokenizer files' turn-ending IDs and the
+        // bundle's eos_token_ids. The base-vocab <|im_end|> baseline is
+        // folded in at runtime by runtimeStopTokens.
+        var additional = bundle.additionalStopTokenIds(tokenizer: tokenizer)
+        // Agentic models stop on <|eot|> so the runner doesn't loop self->user
+        // turns. This is text-adapter-specific, so it is folded in here rather
+        // than in the shared resolver.
+        if let id = agenticEndOfTurnTokenId(thinkingFormat: thinkingFormat, tokenizer: tokenizer) {
+            additional.insert(id)
         }
+        self.additionalEosTokenIds = additional
+        self.maxWhitespaceCount = maxWhitespaceCount
     }
 
     // MARK: - Resource control
@@ -160,7 +197,7 @@ public struct CoreAILanguageModel: LanguageModel {
     /// Estimated on-disk size of the model's main asset, in bytes.
 
     public var estimatedSizeOnDiskBytes: Int? {
-        guard let assetURL = bundle.modelURL(for: ModelBundle.ComponentKey.main) else { return nil }
+        guard let assetURL = bundle.modelBundle.modelURL(for: ModelBundle.ComponentKey.main) else { return nil }
         return assetURL.recursiveFileSizeInBytes()
     }
 
@@ -172,15 +209,10 @@ public struct CoreAILanguageModel: LanguageModel {
         resources.unloadResources()
     }
 
-    /// Whether guided generation is available for this model.
+    /// Whether guided generation is available for this model. Assumes yes
+    /// before an engine is loaded.
     private var isGuidedGenerationSupported: Bool {
-        if let isConstrainedCapable = resources.loadedEngineIsConstrainedCapable {
-            return isConstrainedCapable
-        }
-        if let supportsLogits = resources.loadedEngineSupportsLogits {
-            return supportsLogits
-        }
-        return true
+        resources.loadedEngineSupportsGuidedGeneration ?? true
     }
 
     // MARK: - Executor
@@ -195,6 +227,8 @@ public struct CoreAILanguageModel: LanguageModel {
             let modelIdentifier: String
             let samplingConfig: SamplingConfiguration
             let vocabSize: Int?
+            let prefillChunkSize: Int?
+            let prefillChunkThreshold: Int?
         }
 
         // MARK: - Properties
@@ -205,66 +239,6 @@ public struct CoreAILanguageModel: LanguageModel {
 
         public init(configuration: Configuration) throws {
             self.resources = ModelResources.shared(for: configuration)
-        }
-
-        /// Probes the tokenizer for known reasoning marker pairs. Each
-        /// candidate pair is verified to exist as added/special tokens via
-        /// `convertTokenToId(_:)` — only models that actually have these
-        /// tokens in their vocab match. First match wins; falls back to
-        /// `<think>`/`</think>` so the parser is harmless on models that
-        /// don't emit reasoning markup at all.
-        ///
-        /// Add a new pair here when onboarding a model with different
-        /// markers. For models with non-pair-symmetric formats (e.g.
-        /// gpt-oss / Harmony), a different parser is needed; this one
-        /// covers the `<open>...</close>` shape.
-        fileprivate static func detectThinkingMarkers(
-            using tokenizer: any Tokenizer
-        ) -> (open: String, close: String) {
-            let candidates: [(open: String, close: String)] = [
-                ("<think>", "</think>"),
-                ("<|reasoning_start|>", "<|reasoning_end|>"),
-            ]
-            for pair in candidates {
-                if tokenizer.convertTokenToId(pair.open) != nil,
-                    tokenizer.convertTokenToId(pair.close) != nil
-                {
-                    return pair
-                }
-            }
-            return ("<think>", "</think>")
-        }
-
-        /// Probes the tokenizer for known tool call marker pairs. Each
-        /// candidate tag-pair is verified to exist as special tokens via
-        /// `convertTokenToId(_:)`. Returns nil when the model's tokenizer
-        /// has no tool call tokens at all.
-        ///
-        /// Mistral uses `[TOOL_CALLS]` as a single special token with no
-        /// paired close token; `"\n"` is used as a synthetic close because
-        /// the JSON array is always emitted on a single line. The open marker
-        /// matches the bare token without a trailing space — `parseToolCalls`
-        /// already trims leading whitespace so optional spacing is handled.
-        fileprivate static func detectToolCallMarkers(
-            using tokenizer: any Tokenizer
-        ) -> (open: String, close: String)? {
-            // Standard tag-pair formats — both markers must be special tokens.
-            let tagPairs: [(open: String, close: String)] = [
-                ("<tool_call>", "</tool_call>"),
-                ("<function_calls>", "</function_calls>"),
-            ]
-            for pair in tagPairs
-            where tokenizer.convertTokenToId(pair.open) != nil
-                && tokenizer.convertTokenToId(pair.close) != nil
-            {
-                return pair
-            }
-            // Mistral: [TOOL_CALLS] is a special token but has no paired close token.
-            // Use "\n" as a synthetic close — the JSON array is always on a single line.
-            if tokenizer.convertTokenToId("[TOOL_CALLS]") != nil {
-                return (open: "[TOOL_CALLS]", close: "\n")
-            }
-            return nil
         }
 
         // MARK: - Prewarm (FoundationModels, synchronous)
@@ -283,10 +257,17 @@ public struct CoreAILanguageModel: LanguageModel {
         ) async throws {
             // Tokenization span
             let tokenizationSpan = InstrumentsProfiler.beginTokenization(inputLength: 0)
+            // Map FM's reasoning level to a canonical effort string and pass it to makeTokens.
+            var reasoningEffort: String? = nil
+            if #available(FoundationModels 2.0, *) {
+                reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
+            }
             let promptTokens = Self.makeTokens(
                 from: Array(request.transcript),
                 using: model.tokenizer,
                 tools: request.enabledToolDefinitions,
+                toolCallDetection: model.toolCallDetection,
+                reasoningEffort: reasoningEffort,
                 component: "CoreAIExecutor"
             )
             guard !promptTokens.isEmpty else {
@@ -314,7 +295,7 @@ public struct CoreAILanguageModel: LanguageModel {
 
                 // Check if guided generation is requested
                 if let schema = request.schema {
-                    guard engine.supportsLogits || engine is any ConstrainedGenerationCapable else {
+                    guard engine.supportsGuidedGeneration else {
                         throw LanguageModelError.unsupportedCapability(
                             .init(
                                 capability: .guidedGeneration,
@@ -363,11 +344,7 @@ public struct CoreAILanguageModel: LanguageModel {
                 inferenceOptions: InferenceOptions(maxTokens: maxTokens)
             )
 
-            // All EOS-like tokens: the tokenizer's main EOS plus any additional
-            // stop tokens from tokenizer_config.json (e.g. Gemma's <end_of_turn>).
-            var eosTokens = Set<Int32>()
-            if let id = tokenizer.eosTokenId { eosTokens.insert(Int32(id)) }
-            eosTokens.formUnion(model.additionalEosTokenIds)
+            let eosTokens = tokenizer.runtimeStopTokens(additional: model.additionalEosTokenIds)
             // Incremental-decode buffer. After a clean emit, one token is
             // retained as context for the next step (see below). During a
             // multi-byte sequence that hasn't decoded cleanly yet, multiple
@@ -383,15 +360,17 @@ public struct CoreAILanguageModel: LanguageModel {
             // to a top-level `.reasoning(...)` channel event so it lands as
             // its own `Transcript.Reasoning` entry, not mixed into the
             // user-facing `Transcript.Response`. Markers were resolved at
-            // model init from the tokenizer's known token ids.
+            // model init from the tokenizer's known token ids. A chat template
+            // that writes the open marker itself leaves the prompt inside the
+            // block, so the stream starts as reasoning.
             var thinkParser = ThinkTagParser(
-                open: model.thinkingMarkers.open,
-                close: model.thinkingMarkers.close
-            )
+                format: model.thinkingFormat,
+                startsInReasoning: ThinkTagParser.promptOpensReasoning(
+                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat))
             // Routes tool call markup to .toolCalls(...) channel events.
             // nil when the model's tokenizer has no tool call tokens.
-            var toolCallParser: ToolCallParser? = model.toolCallMarkers.map {
-                ToolCallParser(openMarker: $0.open, closeMarker: $0.close)
+            var toolCallParser: ToolCallParser? = model.toolCallDetection.map {
+                ToolCallParser(openMarker: $0.openMarker, closeMarker: $0.closeMarker, format: $0.format)
             }
             var generatedTokenCount: Int = 0
             var reasoningTokenCount: Int = 0
@@ -557,19 +536,19 @@ public struct CoreAILanguageModel: LanguageModel {
             maxTokens: Int,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
-            let schemaData = try JSONEncoder().encode(schema)
-
-            guard let jsonSchema = String(data: schemaData, encoding: .utf8) else {
-                preconditionFailure("GenerationSchema JSON encoding produced invalid UTF-8")
-            }
+            // The grammar generates properties in the order the schema lists them, which in
+            // GenerationSchema's own encoding changes from one process to the next.
+            let jsonSchema = try GrammarSchemaJSON.ordered(schema)
 
             let strategy: any DecodingStrategy
             if engine is any ConstrainedGenerationCapable {
                 strategy = PipelinedConstrainedDecodingStrategy(
-                    jsonSchema: jsonSchema, vocabSize: model.bundle.vocabSize)
+                    jsonSchema: jsonSchema, vocabSize: model.bundle.vocabSize,
+                    maxWhitespaceCount: model.maxWhitespaceCount)
             } else {
                 strategy = ConstrainedDecodingStrategy(
-                    jsonSchema: jsonSchema, vocabSize: model.bundle.vocabSize)
+                    jsonSchema: jsonSchema, vocabSize: model.bundle.vocabSize,
+                    maxWhitespaceCount: model.maxWhitespaceCount)
             }
             let stopSequences = StopSequences(
                 for: model.tokenizer,
@@ -582,7 +561,7 @@ public struct CoreAILanguageModel: LanguageModel {
                 inferenceEngine: engine,
                 samplingConfiguration: samplingConfig,
                 options: InferenceOptions(maxTokens: maxTokens),
-                stopSequences: stopSequences
+                decoderOptions: DecoderOptions(stopSequences: stopSequences)
             )
 
             // Bridge AsyncThrowingStream -> LanguageModelExecutorGenerationChannel
@@ -628,12 +607,11 @@ public struct CoreAILanguageModel: LanguageModel {
             let name: String
             let arguments: String
 
-            var message: [String: any Sendable] {
-                [
-                    "id": id,
-                    "type": "function",
-                    "function": ["name": name, "arguments": arguments] as [String: any Sendable],
-                ]
+            /// The call as a template's `tool_calls` entry. Decoding sorts the arguments' keys, which
+            /// also makes them render the same way every time: `GeneratedContent` keeps no order of
+            /// its own (its `jsonString` varies from one instance to the next).
+            var message: any Sendable {
+                TemplateValues.toolCall(id: id, name: name, arguments: arguments)
             }
         }
 
@@ -646,6 +624,8 @@ public struct CoreAILanguageModel: LanguageModel {
             from entries: [Transcript.Entry],
             using tokenizer: any Tokenizer,
             tools: [Transcript.ToolDefinition] = [],
+            toolCallDetection: ToolCallDetection? = nil,
+            reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
         ) -> [Int] {
             var messages: [Message] = []
@@ -697,16 +677,57 @@ public struct CoreAILanguageModel: LanguageModel {
 
             let toolSpecs: [ToolSpec]? = tools.isEmpty ? nil : tools.compactMap { makeToolSpec(from: $0) }
 
+            // Phi-family templates read tools from a system message's `tools` key, not the
+            // top-level `tools` variable. Attach the specs there (synthesizing a system message
+            // if none exists) only for that dialect, mirroring the server's ChatHandler. Top-level
+            // `tools` is still passed for families such as Qwen3.
+            messages = injectToolsIntoSystemMessageIfNeeded(
+                messages, toolSpecs: toolSpecs, detection: toolCallDetection)
+
             do {
                 CLILogger.log("Applying chat template via tokenizer", component: component)
-                return try tokenizer.applyChatTemplate(messages: messages, tools: toolSpecs)
+                // Reasoning effort is applied as template context. The server also emits the
+                // legacy `/no_think` literal for models that read it from the system prompt;
+                // this path relies on `enable_thinking`.
+                let extra = reasoningTemplateContext(reasoningEffort)
+                return try tokenizer.applyChatTemplate(
+                    messages: messages, tools: toolSpecs,
+                    additionalContext: extra.isEmpty ? nil : extra)
             } catch {
-                CLILogger.log(
-                    "Failed to apply chat template: \(error), falling back to simple encoding",
+                // Shown without --verbose, once per kind of failure: the simple encoding below is not
+                // what the model was trained on.
+                CLILogger.warnOnce(
+                    "chat template: \(error)",
+                    "Warning: failed to apply chat template: \(error), falling back to simple encoding",
                     component: component)
                 let text = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
                 return tokenizer.encode(text: text)
             }
+        }
+
+        /// Maps FM's `ContextOptions.ReasoningLevel` to our canonical effort string
+        /// (light→low, moderate→medium, deep→high, custom→verbatim).
+        @available(FoundationModels 2.0, *)
+        static func reasoningEffortString(from level: ContextOptions.ReasoningLevel?) -> String? {
+            switch level {
+            case .none: return nil
+            case .some(.light): return "low"
+            case .some(.moderate): return "medium"
+            case .some(.deep): return "high"
+            case .some(.custom(let s)): return s
+            @unknown default: return nil
+            }
+        }
+
+        /// Maps a canonical effort string to chat-template keyword arguments. Mirrors
+        /// `CoreAILMCommon.ReasoningEffort.templateContext`; unifying would require that type in a
+        /// module below both CoreAILanguageModels and CoreAILMCommon (for example CoreAIShared).
+        static func reasoningTemplateContext(_ effort: String?) -> [String: any Sendable] {
+            guard let e = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !e.isEmpty else {
+                return [:]
+            }
+            if e.lowercased() == "none" { return ["enable_thinking": false] }
+            return ["reasoning_effort": e, "enable_thinking": true]
         }
 
         /// Converts a `ToolDefinition` into the `ToolSpec` format expected by
@@ -778,7 +799,7 @@ public struct CoreAILanguageModel: LanguageModel {
             base: SamplingConfiguration
         ) -> SamplingConfiguration {
             if let temperature = options.temperature {
-                return SamplingConfiguration(temperature: temperature)
+                return SamplingConfiguration(temperature: temperature, backend: base.backend)
             }
             return base
         }

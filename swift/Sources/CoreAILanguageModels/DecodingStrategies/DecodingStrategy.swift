@@ -73,15 +73,23 @@ public struct StopSequences: Sendable {
         self.maxLength = sequences.map { $0.count }.max() ?? 0
     }
 
+    /// The stops that are one token each, as a JSON-schema grammar takes them: it allows them only
+    /// once the JSON is complete. Nil when there are none. A grammar cannot take longer sequences.
+    public var singleTokenStopIds: [Int32]? {
+        let ids = sequences.filter { $0.count == 1 }.map { $0[0] }
+        return ids.isEmpty ? nil : ids
+    }
+
     /// Initialize with tokenizer, automatically including EOS tokens
     /// - Parameter tokenizer: Tokenizer to extract EOS token from
     /// - Parameter additionalSequences: Optional additional stop sequences to include
     /// - Parameter additionalEosTokenIds: Optional additional single-token EOS IDs
-    ///   (e.g. from tokenizer_config.json's `additional_special_tokens`)
+    ///   (e.g. from tokenizer_config.json's `additional_special_tokens`); folded
+    ///   into `sequences` in sorted order for deterministic tie-break diagnostics
     public init(
         for tokenizer: any Tokenizer,
         additionalSequences: [[Int32]] = [],
-        additionalEosTokenIds: [Int32] = []
+        additionalEosTokenIds: Set<Int32> = []
     ) {
         var allSequences = additionalSequences
 
@@ -100,8 +108,10 @@ public struct StopSequences: Sendable {
             }
         }
 
-        // Add additional EOS token IDs (e.g. from tokenizer_config.json)
-        for token in additionalEosTokenIds {
+        // Add additional EOS token IDs (e.g. from tokenizer_config.json). Sort at
+        // this ordering boundary so the built sequence order (and thus the
+        // `.stopSequence` diagnostic on ties) is deterministic.
+        for token in additionalEosTokenIds.sorted() {
             if !existingTokens.contains(token) {
                 existingTokens.insert(token)
                 allSequences.append([token])
@@ -153,6 +163,51 @@ public struct StopSequences: Sendable {
 
 // MARK: - Decoding Strategy Protocol
 
+/// A decoded stream that reports, once it has ended, why it ended and how many tokens it took.
+///
+/// A server maps these to `finish_reason` and `usage.completion_tokens`, which it cannot infer from
+/// the results it read: a token that adds no visible text (a byte-level piece mid-character, a
+/// marker the detokenizer holds back) yields no result, and a reply cut short by a failure or a
+/// limit looks the same as one that finished.
+public protocol DecodeOutcomeReporting {
+    /// Why the stream ended: set once it returns nil or throws, nil before then.
+    var stopReason: StopReason? { get }
+
+    /// Tokens the model produced for this reply, including the one that ended it (an end-of-sequence
+    /// token or the last token of a stop sequence), which costs a forward pass like any other.
+    var tokensGenerated: Int { get }
+
+    /// The IDs of the tokens counted in ``tokensGenerated`` from index `start` on, in order. Nil unless
+    /// the stream was decoded with ``DecoderOptions/recordTokenIds``. Readable while the stream runs:
+    /// after a result, it holds every token up to and including that result's.
+    func generatedTokenIds(from start: Int) -> [Int32]?
+}
+
+extension DecodeOutcomeReporting {
+    /// Every ID counted in ``tokensGenerated``; see ``generatedTokenIds(from:)``.
+    public var generatedTokenIds: [Int32]? { generatedTokenIds(from: 0) }
+}
+
+// MARK: - Decoder Options
+
+/// Options that only the decoding strategy acts on; the engine never sees them. Engine options
+/// (`maxTokens`, logits) stay in `InferenceOptions`.
+public struct DecoderOptions: Sendable {
+    /// Token sequences that halt generation.
+    public var stopSequences: StopSequences
+
+    /// Record every generated token ID, including the one that ended the reply, for
+    /// ``DecodeOutcomeReporting/generatedTokenIds(from:)``. Off by default, and then the stream keeps
+    /// no record and does no work for it. A strategy that cannot record the IDs throws
+    /// `InferenceRuntimeError.unsupportedDecoderOption` from `decode` rather than ignore it.
+    public var recordTokenIds: Bool
+
+    public init(stopSequences: StopSequences, recordTokenIds: Bool = false) {
+        self.stopSequences = stopSequences
+        self.recordTokenIds = recordTokenIds
+    }
+}
+
 /// Decoding strategies produce text + optional enrichments (logits, token IDs)
 /// from an inference engine.
 public protocol DecodingStrategy: Sendable {
@@ -168,8 +223,8 @@ public protocol DecodingStrategy: Sendable {
     ///   - tokenizer: Tokenizer for encoding/decoding
     ///   - inferenceEngine: Engine for model inference
     ///   - samplingConfiguration: Sampling parameters (temperature, topK, etc.)
-    ///   - options: Inference options (maxTokens, includeLogits)
-    ///   - stopSequences: Token sequences that halt generation
+    ///   - options: Inference options (maxTokens, tokens, logits)
+    ///   - decoderOptions: Stop sequences and other options only the strategy acts on
     /// - Returns: Stream of `GenerationResult` (text + optional logits)
     func decode(
         from input: Input,
@@ -177,7 +232,7 @@ public protocol DecodingStrategy: Sendable {
         inferenceEngine: any InferenceEngine,
         samplingConfiguration: SamplingConfiguration,
         options: InferenceOptions,
-        stopSequences: StopSequences
+        decoderOptions: DecoderOptions
     ) async throws -> ResultSequence
 }
 

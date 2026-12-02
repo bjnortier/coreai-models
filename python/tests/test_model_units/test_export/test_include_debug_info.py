@@ -20,8 +20,10 @@ import pytest
 
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
 from coreai_models.diffusion.pipeline import DiffusionExportConfig
+from coreai_models.embedding import export as embedding_export
 from coreai_models.export.pipeline import ExportConfig
 from coreai_models.llm.export import build_parser
+from coreai_models.segmentation.export import build_parser as build_segmentation_parser
 
 
 def _repo_root() -> Path:
@@ -77,11 +79,26 @@ def test_llm_cli_resolves_the_flag_onto_the_export_config() -> None:
         assert config.include_debug_info is expected
 
 
+# --- coreai.embedding.export ------------------------------------------
+
+
+def test_embedding_cli_passes_the_flag_to_the_export(tmp_path, monkeypatch) -> None:
+    """Covers the wiring in ``main``, not just the parser."""
+    seen = {}
+    monkeypatch.setattr(
+        embedding_export, "export_embedding_bundle", lambda exporter, out, **kw: seen.update(kw)
+    )
+    argv = ["embeddinggemma-2", "--output-dir", str(tmp_path)]
+    for extra, expected in (([], False), (["--include-debug-info"], True)):
+        assert embedding_export.main(argv + extra) == 0
+        assert seen["include_debug_info"] is expected
+
+
 # --- standalone models/*/export.py recipes ----------------------------
 
-# ``models/sam3/export.py`` delegates to the segmentation CLI, so it inherits
-# the flag rather than declaring one.
-_DELEGATING_RECIPES = {"sam3"}
+# ``models/sam3/export.py`` and ``models/sam3_video/export.py`` delegate to the
+# segmentation CLI, so they inherit the flag rather than declaring one.
+_DELEGATING_RECIPES = {"sam3", "sam3_video"}
 
 
 def _standalone_recipes() -> list[Path]:
@@ -99,6 +116,21 @@ def test_every_standalone_recipe_is_discovered() -> None:
     assert len(_standalone_recipes()) >= 12
 
 
+@pytest.mark.parametrize("recipe_name", sorted(_DELEGATING_RECIPES))
+def test_delegating_recipe_actually_routes_through_the_shared_cli(recipe_name: str) -> None:
+    """Keep the exemption above honest.
+
+    A recipe is excused from declaring ``--include-debug-info`` only because it
+    hands argv to the segmentation CLI, which declares it. If one ever stopped
+    delegating, the exemption would silently become a hole.
+    """
+    source = (_repo_root() / "models" / recipe_name / "export.py").read_text()
+    assert "coreai_models.segmentation.export" in source, (
+        f"{recipe_name}: exempted as delegating, but does not call the segmentation CLI"
+    )
+    assert "--include-debug-info" in build_segmentation_parser().format_help()
+
+
 @pytest.mark.parametrize("recipe", _standalone_recipes(), ids=lambda p: p.parent.name)
 def test_standalone_recipe_defaults_to_release_and_offers_include_debug_info(recipe: Path) -> None:
     """A ``.aimodel`` must not differ based on which script produced it.
@@ -110,8 +142,35 @@ def test_standalone_recipe_defaults_to_release_and_offers_include_debug_info(rec
     assert "--include-debug-info" in source, (
         f"{recipe.parent.name}: missing the --include-debug-info flag"
     )
-    assert "Mode.RELEASE" in source, f"{recipe.parent.name}: does not default to RELEASE mode"
+    # A recipe defaults to RELEASE either by naming the mode explicitly
+    # (``Mode.RELEASE``) or by threading ``include_debug_info`` through the shared
+    # export helpers (``export_to_coreai`` / ``export_macos_model``), which default
+    # to RELEASE when it is False.
+    defaults_to_release = "Mode.RELEASE" in source or (
+        "include_debug_info" in source
+        and ("export_to_coreai" in source or "export_macos_model" in source)
+    )
+    assert defaults_to_release, (
+        f"{recipe.parent.name}: does not default to RELEASE mode (neither Mode.RELEASE "
+        "nor include_debug_info threaded through a shared export helper)"
+    )
     assert "TorchConverter()" not in source, (
         f"{recipe.parent.name}: constructs TorchConverter() with no mode, "
         "which silently inherits the library's DEBUG default"
     )
+
+
+# --- coreai.embedding.export (CLIP, CLAP) -----------------------------
+
+
+@pytest.mark.parametrize("model", ["clip-vit-b32", "clap-htsat"])
+def test_embedding_cli_passes_the_flag_for_clip_and_clap(model, tmp_path, monkeypatch) -> None:
+    """Covers the wiring in ``main``, not just the parser."""
+    seen = {}
+    monkeypatch.setattr(
+        embedding_export, "export_embedding_bundle", lambda exporter, out, **kw: seen.update(kw)
+    )
+    argv = [model, "--output-dir", str(tmp_path)]
+    for extra, expected in (([], False), (["--include-debug-info"], True)):
+        assert embedding_export.main(argv + extra) == 0
+        assert seen["include_debug_info"] is expected

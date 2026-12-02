@@ -38,8 +38,8 @@ public struct CoreAIVisionLanguageModel: LanguageModel {
     ///
     /// - Parameter url: URL to the bundle directory (`kind=vlm`).
     public init(resourcesAt url: URL) async throws {
-        let bundle = try LanguageBundle(at: url)
-        guard bundle.bundle.kind == .vlm else {
+        let bundle = try LanguageModelBundle(at: url)
+        guard bundle.modelBundle.kind == .vlm else {
             throw InferenceRuntimeError.invalidArgument(
                 "CoreAIVisionLanguageModel requires a VLM bundle (kind=vlm)")
         }
@@ -48,39 +48,31 @@ public struct CoreAIVisionLanguageModel: LanguageModel {
                 "VLM bundle missing 'vision' config in metadata.json")
         }
 
-        let visionURL = try bundle.requireModelURL(for: ModelBundle.ComponentKey.vision)
-        let embedURL = try bundle.requireModelURL(for: ModelBundle.ComponentKey.embedding)
-        let mainURL = try bundle.requireModelURL(for: ModelBundle.ComponentKey.main)
-
-        let baseConfig = ModelConfig(
-            name: bundle.name,
-            tokenizer: bundle.tokenizer,
-            vocabSize: bundle.vocabSize,
-            maxContextLength: bundle.maxContextLength,
-            serializedModel: [mainURL.path],
-            function: bundle.language.functionMap?.name(for: "main") ?? "main"
-        )
-        let vlmConfig = VLMModelConfig(base: baseConfig, visionConfig: visionConfig)
-
-        // Load the tokenizer and the three model components concurrently.
+        // Load the tokenizer while the factory prepares the engine's components.
         async let tokenizerResult = bundle.loadTokenizer()
-        async let visionModelResult = PreparedModel.prepare(at: visionURL)
-        async let embedModelResult = PreparedModel.prepare(at: embedURL)
-        async let llmModelResult = PreparedModel.prepare(at: mainURL)
 
-        let engine = try await CoreAISequentialVLMEngine(
-            config: vlmConfig,
-            visionModel: try await visionModelResult,
-            embedModel: try await embedModelResult,
-            llmModel: try await llmModelResult,
-            options: EngineOptions()
+        let engine = try await EngineFactory.createEngine(
+            bundle: bundle,
+            options: EngineOptions(
+                prefillChunkSize: bundle.language.prefillChunkSize,
+                prefillChunkThreshold: bundle.language.prefillChunkThreshold
+            )
         )
+        guard let vlmEngine = engine as? any MultimodalInferenceEngine, vlmEngine.acceptsMultimodalInput else {
+            throw InferenceRuntimeError.invalidArgument(
+                "The \(type(of: engine)) built for this VLM bundle does not accept image input")
+        }
+
+        let tokenizer = try await tokenizerResult
+
+        let additionalStopTokenIds = bundle.additionalStopTokenIds(tokenizer: tokenizer)
 
         self.executorConfiguration = CoreAIVLMExecutor.Configuration(
             bundleURL: url,
-            engine: engine,
-            tokenizer: try await tokenizerResult,
-            visionConfig: visionConfig
+            engine: vlmEngine,
+            tokenizer: tokenizer,
+            visionConfig: visionConfig,
+            additionalStopTokenIds: additionalStopTokenIds
         )
     }
 }
@@ -92,9 +84,10 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
 
     public struct Configuration: Hashable, Sendable {
         let bundleURL: URL
-        let engine: CoreAISequentialVLMEngine
+        let engine: any MultimodalInferenceEngine
         let tokenizer: any Tokenizer
         let visionConfig: VisionConfig
+        let additionalStopTokenIds: Set<Int32>
 
         public static func == (lhs: Configuration, rhs: Configuration) -> Bool {
             lhs.bundleURL == rhs.bundleURL
@@ -104,14 +97,16 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         }
     }
 
-    private let engine: CoreAISequentialVLMEngine
+    private let engine: any MultimodalInferenceEngine
     private let tokenizer: any Tokenizer
     private let visionConfig: VisionConfig
+    private let additionalStopTokenIds: Set<Int32>
 
     public init(configuration: Configuration) throws {
         self.engine = configuration.engine
         self.tokenizer = configuration.tokenizer
         self.visionConfig = configuration.visionConfig
+        self.additionalStopTokenIds = configuration.additionalStopTokenIds
     }
 
     public nonisolated(nonsending) func respond(
@@ -157,15 +152,13 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         )
 
         let maxTokens = request.generationOptions.maximumResponseTokens ?? 512
-        var stopTokens = Set<Int32>()
-        if let eos = tokenizer.eosTokenId { stopTokens.insert(Int32(eos)) }
-        if let imEnd = tokenizer.convertTokenToId("<|im_end|>") { stopTokens.insert(Int32(imEnd)) }
+        let stopTokens = tokenizer.runtimeStopTokens(additional: additionalStopTokenIds)
 
         let stream = try await engine.generate(
             with: embeddedInput,
             tokens: promptTokens,
             samplingConfiguration: SamplingConfiguration(temperature: 1.0, topK: 1),
-            inferenceOptions: InferenceOptions(maxTokens: maxTokens, includeLogits: false)
+            inferenceOptions: .extend(maxTokens: maxTokens)
         )
 
         var generatedCount = 0
@@ -209,26 +202,13 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         imageTokenId: Int32,
         tokenizer: any Tokenizer
     ) -> [Int32] {
-        let imageToken = tokenizer.convertIdToToken(Int(imageTokenId)) ?? "<|image_pad|>"
+        let imageToken = ImagePlaceholders.text(imageTokenId: imageTokenId, tokenizer: tokenizer)
         if let templated = try? PromptUtils.maybeApplyTokenizerChatTemplate(
-            .prompt("\(imageToken)\n\(userText)"), tokenizer: tokenizer)
+            .prompt("\(imageToken)\n\(userText)"), tokenizer: tokenizer),
+            let expanded = ImagePlaceholders.expand(
+                templated.map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: [imageTokenCount])
         {
-            var result: [Int32] = []
-            result.reserveCapacity(templated.count + imageTokenCount)
-            var expanded = false
-            for tokenInt in templated {
-                let token = Int32(tokenInt)
-                if token == imageTokenId {
-                    if !expanded {
-                        result.append(
-                            contentsOf: [Int32](repeating: imageTokenId, count: imageTokenCount))
-                        expanded = true
-                    }
-                    continue
-                }
-                result.append(token)
-            }
-            if expanded { return result }
+            return expanded
         }
 
         // Fallback for tokenizers without a multimodal chat template. Uses the

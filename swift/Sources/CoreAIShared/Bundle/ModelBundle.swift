@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAI
 import Foundation
 
 /// In-memory representation of a model bundle directory (`metadata.json` + assets).
@@ -10,14 +11,14 @@ import Foundation
 /// `ModelBundle` parses only the common fields shared across every bundle kind.
 /// Kind-specific config blocks (`language`, `vlm`, `diffusion`, `segmenter`) are
 /// decoded by per-kind types in their respective runner modules
-/// (`LanguageBundle` in CoreAILanguageModels, etc.) using the preserved `raw`
+/// (`LanguageModelBundle` in CoreAILanguageModels, etc.) using the preserved `raw`
 /// JSON.
 ///
 /// Two access patterns:
 /// - **Inspection**: `let bundle = try ModelBundle(at: url)` then
 ///   `bundle.language?.tokenizer` (extension property in CoreAILanguageModels).
 ///   Lossy — returns `nil` for kind mismatch or malformed payload.
-/// - **Strict load**: `let lang = try LanguageBundle(at: url)`. Throws on
+/// - **Strict load**: `let lang = try LanguageModelBundle(at: url)`. Throws on
 ///   kind mismatch / missing required fields. Use when the caller has
 ///   committed to a specific kind.
 public struct ModelBundle: Sendable {
@@ -28,11 +29,20 @@ public struct ModelBundle: Sendable {
     public let userData: [String: String]?
 
     /// Role-to-filename mapping from the `"assets"` field in metadata.json.
+    /// Every entry must be a Core AI model; see `validateModelAssets()`.
     public let assets: [String: String]
+
+    /// Role-to-filename mapping from the `"auxiliary_assets"` field in metadata.json:
+    /// supporting files that are not Core AI models (e.g. raw tensor data such as the
+    /// per-layer embeddings table). Absent in most bundles.
+    public let auxiliaryAssets: [String: String]
 
     /// Full metadata.json bytes, preserved so kind-specific decoders can read
     /// their own blocks without re-reading the file.
     public let raw: Data
+
+    /// `metadata_version` values this runtime loads. Any other version is rejected.
+    private static let supportedMetadataVersions = ["0.3", "0.2"]
 
     // MARK: - Component Keys
 
@@ -40,6 +50,7 @@ public struct ModelBundle: Sendable {
         public static let main = "main"
         public static let vision = "vision"
         public static let embedding = "embedding"
+        public static let drafter = "drafter"
     }
 
     /// All component keys declared in this bundle's `assets` map, sorted.
@@ -48,13 +59,21 @@ public struct ModelBundle: Sendable {
     }
 
     /// Resolve a component's URL within the bundle by role key.
-    /// Falls back to `.aimodelc` if the declared `.aimodel` path doesn't exist on disk.
     public func modelURL(for key: String) -> URL? {
         guard let path = assets[key] else { return nil }
-        return Self.resolveAssetURL(path, in: bundlePath)
+        return bundlePath.appending(path: path)
     }
 
-    /// Required-component variant — throws `BundleError.missingField` if absent.
+    /// Resolve an auxiliary asset's URL within the bundle by role key.
+    public func auxiliaryAssetURL(for key: String) -> URL? {
+        guard let path = auxiliaryAssets[key] else { return nil }
+        return bundlePath.appending(path: path)
+    }
+
+    /// Required-component variant — throws `BundleError.missingField` if absent from
+    /// `assets`. Does not check whether the resolved file exists on disk or is a valid
+    /// model; callers that need that guarantee should call `validateModelAssets()` first
+    /// (as `llm-runner`/`llm-server` do).
     public func requireModelURL(for key: String) throws -> URL {
         guard let url = modelURL(for: key) else {
             throw BundleError.missingField("assets.\(key)")
@@ -62,68 +81,72 @@ public struct ModelBundle: Sendable {
         return url
     }
 
-    /// Resolve an asset path against a directory, falling back from `.aimodel` to `.aimodelc`.
-    ///
-    /// When `coreai-build compile` produces a compiled `.aimodelc` from a source `.aimodel`,
-    /// metadata.json still references the original name. This finds the compiled variant
-    /// so users don't need to hand-edit metadata.json after compilation.
-    public static func resolveAssetURL(_ path: String, in directory: URL) -> URL {
-        let url = directory.appending(path: path)
-        if FileManager.default.fileExists(atPath: url.path) { return url }
-        if path.hasSuffix(".aimodel") {
-            let compiled = directory.appending(path: path + "c")
-            if FileManager.default.fileExists(atPath: compiled.path) { return compiled }
-        }
-        return url
-    }
-
-    /// Verify all declared assets exist on disk. Throws `BundleError.missingAsset`
-    /// with guidance if a component is missing (e.g. after manual compilation).
-    public func verify() throws {
+    /// Verify every declared asset exists on disk and is a valid Core AI model, per
+    /// `AIModelAsset.isValid(at:)` — this is the framework's own canonical check, so
+    /// supported extensions/formats never need duplicating here. Throws
+    /// `BundleError.missingAsset` if a component's declared path doesn't exist, or
+    /// `BundleError.invalidModelAsset` if it exists but isn't a valid model. Auxiliary assets
+    /// are only checked for existence, since they aren't Core AI models.
+    public func validateModelAssets() throws {
         for (key, filename) in assets {
-            let url = Self.resolveAssetURL(filename, in: bundlePath)
-            if !FileManager.default.fileExists(atPath: url.path) {
-                throw BundleError.missingAsset(key: key, path: url)
+            let url = bundlePath.appending(path: filename)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw BundleError.missingAsset(key: key, url: url)
+            }
+            guard AIModelAsset.isValid(at: url) else {
+                throw BundleError.invalidModelAsset(key: key, url: url)
+            }
+        }
+        for (key, filename) in auxiliaryAssets {
+            let url = bundlePath.appending(path: filename)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw BundleError.missingAsset(key: key, url: url)
             }
         }
     }
 
     // MARK: - Errors
 
-    public enum BundleError: Error, CustomStringConvertible {
+    public enum BundleError: Error, CustomStringConvertible, LocalizedError {
         case missingMetadata(URL)
         case malformedMetadata(URL, underlying: Error)
         case unsupportedVersion(String)
         case kindMismatch(expected: BundleKind, got: BundleKind)
         case missingField(String)
-        case missingAsset(key: String, path: URL)
+        case missingAsset(key: String, url: URL)
+        case invalidModelAsset(key: String, url: URL)
         case pointedAtModelAsset(URL)
 
         public var description: String {
             switch self {
             case .pointedAtModelAsset(let url):
-                return "'\(url.lastPathComponent)' is a model asset, not a model bundle "
-                    + "directory. A model bundle directory contains metadata, a tokenizer, "
-                    + "and a model asset."
+                return "'\(url.lastPathComponent)' is a model, not a model bundle "
+                    + "directory. A model bundle directory contains one or more Core AI models "
+                    + "and other supporting files, e.g., metadata, or tokenizer"
             case .missingMetadata(let url):
                 return "metadata.json not found at \(url.path)"
             case .malformedMetadata(let url, let err):
                 return "malformed metadata.json at \(url.path): \(err)"
             case .unsupportedVersion(let v):
-                return "unsupported metadata_version '\(v)' (known: 0.2)"
+                let known = ModelBundle.supportedMetadataVersions.joined(separator: ", ")
+                return "unsupported metadata_version '\(v)' (known: \(known))"
             case .kindMismatch(let expected, let got):
                 return "expected bundle kind \(expected), got \(got)"
             case .missingField(let name):
                 return "metadata is missing required field '\(name)'"
-            case .missingAsset(let key, let path):
-                return """
-                    Asset '\(key)' not found at \(path.path). \
-                    If you compiled this model with `xcrun coreai-build compile`, \
-                    update metadata.json "assets" to reference the compiled filename \
-                    (e.g. modelName.architectureName.aimodelc). See models/README.md#compiled-models
-                    """
+            case .missingAsset(let key, let url):
+                return
+                    "Asset '\(key)' of metadata.json in the bundle requires '\(url.lastPathComponent)', but not found"
+            case .invalidModelAsset(let key, let url):
+                return
+                    "Asset '\(key)' of metadata.json in the bundle at '\(url.lastPathComponent)' is not a valid Core AI model"
             }
         }
+
+        /// Without this, `error.localizedDescription` — what a SwiftUI host app naturally
+        /// shows a user — bridges through `NSError` and yields "The operation couldn't be
+        /// completed. (CoreAIShared.BundleError error 2.)", discarding every message above.
+        public var errorDescription: String? { description }
     }
 
     // MARK: - Initialization
@@ -134,14 +157,10 @@ public struct ModelBundle: Sendable {
     }
 
     public init(at url: URL) throws {
-        // A model bundle is a *directory* (metadata.json + assets + tokenizer).
-        // If the caller points us directly at a `.aimodel`/`.aimodelc` asset,
-        // fail with actionable guidance. This must run before any filesystem
-        // read: a compiled `.aimodelc` is itself a directory holding its own
-        // unrelated metadata.json, which would otherwise parse as a bogus 0.1
-        // bundle and surface a misleading "unsupported metadata_version" error.
-        let ext = url.pathExtension.lowercased()
-        if ext == "aimodel" || ext == "aimodelc" {
+        // A model bundle is a *directory* (metadata.json + models + tokenizer).
+        // If url points directly at a Core AI model (instead of directory),
+        // fail with actionable guidance.
+        if AIModelAsset.isValid(at: url) {
             throw BundleError.pointedAtModelAsset(url)
         }
         let metadataURL = url.appending(path: "metadata.json")
@@ -171,7 +190,7 @@ public struct ModelBundle: Sendable {
         }
 
         let version = envelope.metadataVersion ?? "0.1"
-        guard version == "0.2" else {
+        guard Self.supportedMetadataVersions.contains(version) else {
             throw BundleError.unsupportedVersion(version)
         }
 
@@ -182,11 +201,12 @@ public struct ModelBundle: Sendable {
             throw BundleError.malformedMetadata(
                 bundlePath.appending(path: "metadata.json"), underlying: error)
         }
-        self.metadataVersion = "0.2"
+        self.metadataVersion = version
         self.kind = common.kind
         self.name = common.name
         self.userData = common.userData
         self.assets = common.assets ?? [:]
+        self.auxiliaryAssets = common.auxiliaryAssets ?? [:]
     }
 }
 
@@ -206,9 +226,11 @@ extension ModelBundle {
         let name: String
         let userData: [String: String]?
         let assets: [String: String]?
+        let auxiliaryAssets: [String: String]?
 
         enum CodingKeys: String, CodingKey {
             case kind, name, assets
+            case auxiliaryAssets = "auxiliary_assets"
             case userData = "user_data"
         }
     }

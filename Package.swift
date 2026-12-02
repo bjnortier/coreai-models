@@ -24,9 +24,21 @@ let package = Package(
             ]
         ),
         .library(
+            name: "CoreAIVideoDiffusion",
+            targets: [
+                "CoreAIVideoDiffusionPipeline"
+            ]
+        ),
+        .library(
             name: "CoreAISegmentation",
             targets: [
                 "CoreAIImageSegmenter"
+            ]
+        ),
+        .library(
+            name: "CoreAIVideoSegmentation",
+            targets: [
+                "CoreAIVideoSegmenter"
             ]
         ),
         .library(
@@ -46,8 +58,13 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.2.0"),
-        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.1.0"),
+        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.4.0"),
+        // Also resolved through swift-transformers. Chat templates need 2.5.1: a stable key order in
+        // tojson (2.3.5), loop.previtem/nextitem (2.3.6), tojson written like json.dumps (2.5.0) and
+        // whitespace control on comment tags (2.5.1).
+        .package(url: "https://github.com/huggingface/swift-jinja.git", from: "2.5.1"),
         .package(url: "https://github.com/mlc-ai/xgrammar", exact: "0.2.2"),
+        .package(url: "https://github.com/hummingbird-project/hummingbird", exact: "2.22.0"),
     ],
     targets: [
         .target(
@@ -56,6 +73,7 @@ let package = Package(
                 "CoreAIShared",
                 "CXGrammar",
                 .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "swift/Sources/CoreAILanguageModels",
             swiftSettings: [
@@ -79,6 +97,14 @@ let package = Package(
             name: "CoreAIObjectDetector",
             dependencies: ["CoreAIShared"],
             path: "swift/Sources/CoreAIObjectDetector",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .target(
+            name: "CoreAIVideoSegmenter",
+            dependencies: ["CoreAIShared"],
+            path: "swift/Sources/CoreAIVideoSegmenter",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -120,6 +146,29 @@ let package = Package(
             ]
         ),
 
+        .target(
+            name: "CoreAIVideoDiffusionPipeline",
+            dependencies: [
+                "CoreAIDiffusionPipeline",
+                "CoreAIShared",
+                .product(name: "Transformers", package: "swift-transformers"),
+            ],
+            path: "swift/Sources/CoreAIVideoDiffusionPipeline",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+
+        // Shared types for LLM CLI tools (used by both llm-runner and llm-server)
+        .target(
+            name: "CoreAILMCommon",
+            dependencies: [],
+            path: "swift/Sources/CoreAILMCommon",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+
         // CXGrammar C bridge
         .target(
             name: "CXGrammar",
@@ -140,16 +189,45 @@ let package = Package(
             ]
         ),
 
+        // Memory measurement and options shared by the CLI tools (not itself a tool)
+        .target(
+            name: "CoreAIMemoryMeasurement",
+            dependencies: [
+                "CoreAIShared",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Sources/Tools/CoreAIMemoryMeasurement",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+
         // MARK: Executable targets
 
         .executableTarget(
             name: "llm-runner",
             dependencies: [
                 "CoreAILanguageModels",
+                "CoreAIMemoryMeasurement",
                 "CoreAIShared",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "swift/Sources/Tools/llm-runner",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .executableTarget(
+            name: "llm-server",
+            dependencies: [
+                "CoreAILanguageModels",
+                "CoreAILMCommon",
+                "CoreAIMemoryMeasurement",
+                "CoreAIShared",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Hummingbird", package: "hummingbird"),
+            ],
+            path: "swift/Sources/Tools/llm-server",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -179,6 +257,18 @@ let package = Package(
             ]
         ),
         .executableTarget(
+            name: "video-segmenter",
+            dependencies: [
+                "CoreAIVideoSegmenter",
+                "CoreAIShared",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Sources/Tools/video-segmenter",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .executableTarget(
             name: "diffusion-runner",
             dependencies: [
                 "CoreAIDiffusionPipeline",
@@ -186,6 +276,18 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "swift/Sources/Tools/diffusion-runner",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .executableTarget(
+            name: "videodiffusion-runner",
+            dependencies: [
+                "CoreAIVideoDiffusionPipeline",
+                "CoreAIShared",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Sources/Tools/videodiffusion-runner",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -208,6 +310,7 @@ let package = Package(
             name: "llm-benchmark",
             dependencies: [
                 "CoreAILanguageModels",
+                "CoreAIMemoryMeasurement",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "swift/Sources/Tools/benchmark",
@@ -248,10 +351,12 @@ let package = Package(
                 "CoreAIShared",
                 "TestUtilities",
                 .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "swift/Tests/LanguageModelsTests",
             resources: [
-                .copy("Resources/MinimalTokenizer")
+                .copy("Resources/MinimalTokenizer"),
+                .copy("Resources/QwenSplitTokenizer"),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")
@@ -259,6 +364,14 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("c++")
             ]
+        ),
+        .testTarget(
+            name: "LLMRunnerTests",
+            dependencies: [
+                "llm-runner",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Tests/LLMRunnerTests"
         ),
         .testTarget(
             name: "ImageSegmenterTests",
@@ -269,9 +382,22 @@ let package = Package(
             path: "swift/Tests/ImageSegmenterTests"
         ),
         .testTarget(
+            name: "VideoSegmenterTests",
+            dependencies: [
+                "CoreAIVideoSegmenter",
+                "CoreAIShared",
+            ],
+            path: "swift/Tests/VideoSegmenterTests",
+            resources: [
+                .copy("Resources/tracking_keys.json")
+            ]
+        ),
+        .testTarget(
             name: "DiffusionPipelineTests",
             dependencies: [
                 "CoreAIDiffusionPipeline",
+                "CoreAIShared",
+                "CoreAIVideoDiffusionPipeline",
                 "TestUtilities",
             ],
             path: "swift/Tests/DiffusionPipelineTests"
@@ -285,6 +411,22 @@ let package = Package(
             name: "CoreAISharedTests",
             dependencies: ["CoreAIShared", "TestUtilities"],
             path: "swift/Tests/CoreAISharedTests"
+        ),
+        .testTarget(
+            name: "CoreAILMCommonTests",
+            dependencies: ["CoreAILMCommon"],
+            path: "swift/Tests/CoreAILMCommonTests"
+        ),
+        .testTarget(
+            name: "LLMServerTests",
+            dependencies: [
+                "llm-server",
+                "CoreAILanguageModels",
+                "CoreAILMCommon",
+                "TestUtilities",
+                .product(name: "Transformers", package: "swift-transformers"),
+            ],
+            path: "swift/Tests/LLMServerTests"
         ),
         .testTarget(
             name: "GuidedGenerationTests",

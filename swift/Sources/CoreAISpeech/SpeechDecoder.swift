@@ -45,6 +45,9 @@ public struct DecodeStats: Sendable {
         public var multiTokenSteps = 0
         /// Outer steps that emitted no token at all.
         public var blankOnlySteps = 0
+        /// Times the predictor was zeroed after a long silence, which only happens when a
+        /// caller opts in with `resetAfterSilenceFrames`. 0 on the offline path.
+        public var predictorResets = 0
 
         public init() {}
     }
@@ -165,8 +168,9 @@ public struct WhisperDecoder: SpeechDecoder {
             let t0 = ContinuousClock.now
             try await step(tokens.last!, pos: pos)
             stepTimesMs.append((ContinuousClock.now - t0).inMilliseconds)
-            let logits = flattenAsFloat(logitsArray)
-            let next = Int32(logits.indices.max(by: { logits[$0] < logits[$1] })!)
+            // Scan the logits in place; `argmaxFloat` ties to the lowest index (same as the
+            // previous `max(by:)`) without flattening a whole vocab row per step.
+            let next = Int32(argmaxFloat(logitsArray, in: 0..<vocabSize))
             tokens.append(next)
             pos += 1
             if next == config.eotToken { break }

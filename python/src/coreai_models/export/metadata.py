@@ -35,6 +35,15 @@ class AIModelMetadataFields:
 # `coreai_models.model_registry`, add a matching entry here.
 _METADATA: dict[str, AIModelMetadataFields] = {
     # ---- LLMs ----
+    "allenai/OLMo-2-0425-1B-Instruct": AIModelMetadataFields(
+        author="Allen Institute for AI",
+        license="Apache-2.0",
+        model_description=(
+            "OLMo-2-0425-1B-Instruct is a 1B-parameter instruction-tuned causal "
+            "language model from Allen Institute for AI's OLMo 2 family. "
+            "Source: https://huggingface.co/allenai/OLMo-2-0425-1B-Instruct"
+        ),
+    ),
     "Qwen/Qwen2.5-1.5B-Instruct": AIModelMetadataFields(
         author="Qwen Team",
         license="Apache-2.0",
@@ -50,6 +59,14 @@ _METADATA: dict[str, AIModelMetadataFields] = {
         model_description=(
             "Qwen3-0.6B is a 0.6B-parameter causal language model from the Qwen3 "
             "family. Source: https://huggingface.co/Qwen/Qwen3-0.6B"
+        ),
+    ),
+    "Qwen/Qwen3-1.7B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3-1.7B is a 1.7B-parameter causal language model from the Qwen3 "
+            "family. Source: https://huggingface.co/Qwen/Qwen3-1.7B"
         ),
     ),
     "Qwen/Qwen3-4B": AIModelMetadataFields(
@@ -77,6 +94,109 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct"
         ),
     ),
+    "Qwen/Qwen3.5-0.8B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-0.8B is a 0.8B-parameter causal language model from the "
+            "Qwen3.5 family, using a hybrid decoder that interleaves full "
+            "attention with gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-0.8B"
+        ),
+    ),
+    "Qwen/Qwen3.5-2B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-2B is a 2B-parameter causal language model from the Qwen3.5 "
+            "family, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-2B"
+        ),
+    ),
+    "Qwen/Qwen3.5-4B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-4B is a 4B-parameter causal language model from the Qwen3.5 "
+            "family, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-4B"
+        ),
+    ),
+    "Qwen/Qwen3.5-9B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-9B is a 9B-parameter causal language model from the Qwen3.5 "
+            "family, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-9B"
+        ),
+    ),
+    "Qwen/Qwen3.5-27B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-27B is a 27B-parameter causal language model from the Qwen3.5 "
+            "family, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-27B"
+        ),
+    ),
+    "Qwen/Qwen3.5-35B-A3B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-35B-A3B is a 35B-parameter mixture-of-experts causal language "
+            "model from the Qwen3.5 family with 3B active parameters per token, "
+            "using a hybrid decoder that interleaves full attention with gated "
+            "delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-35B-A3B"
+        ),
+    ),
+    "Qwen/Qwen3.5-122B-A10B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.5-122B-A10B is a 122B-parameter mixture-of-experts causal "
+            "language model from the Qwen3.5 family with 10B active parameters per "
+            "token, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.5-122B-A10B"
+        ),
+    ),
+    "Qwen/Qwen3.6-27B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.6-27B is a 27B-parameter causal language model from the Qwen3.6 "
+            "family, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.6-27B"
+        ),
+    ),
+    "Qwen/Qwen3.6-35B-A3B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.6-35B-A3B is a 35B-parameter mixture-of-experts causal language "
+            "model from the Qwen3.6 family with 3B active parameters per token, "
+            "using a hybrid decoder that interleaves full attention with gated "
+            "delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.6-35B-A3B"
+        ),
+    ),
+    "Qwen/Qwen3.8-27B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3.8-27B is a 27B-parameter causal language model from the Qwen3.8 "
+            "family, using a hybrid decoder that interleaves full attention with "
+            "gated delta-net layers. "
+            "Source: https://huggingface.co/Qwen/Qwen3.8-27B"
+        ),
+    ),
     "google/gemma-3-4b-it": AIModelMetadataFields(
         author="Gemma Team",
         license="Gemma Terms of Use",
@@ -93,6 +213,54 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Gemma 3 12B IT is a 12B-parameter instruction-tuned multimodal model "
             "from Google's Gemma 3 family; this export targets the text decoder. "
             "Source: https://huggingface.co/google/gemma-3-12b-it"
+        ),
+    ),
+    "google/gemma-3n-E2B-it": AIModelMetadataFields(
+        author="Gemma Team",
+        license="Gemma Terms of Use",
+        model_description=(
+            "Gemma 3n E2B is a ~5B-parameter on-device language model from Google's "
+            "Gemma 3n family using AltUp for efficient inference. "
+            "Source: https://huggingface.co/google/gemma-3n-E2B-it"
+        ),
+    ),
+    "google/gemma-3n-E4B-it": AIModelMetadataFields(
+        author="Gemma Team",
+        license="Gemma Terms of Use",
+        model_description=(
+            "Gemma 3n E4B is a ~10B-parameter on-device language model from Google's "
+            "Gemma 3n family using AltUp for efficient inference. "
+            "Source: https://huggingface.co/google/gemma-3n-E4B-it"
+        ),
+    ),
+    "google/gemma-4-E2B-it": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "Gemma 4 E2B IT is a ~5B-parameter instruction-tuned on-device model from "
+            "Google's Gemma 4 family using Per-Layer Embeddings; this export targets the "
+            "text decoder. Source: https://huggingface.co/google/gemma-4-E2B-it"
+        ),
+    ),
+    "google/gemma-4-E4B-it": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "Gemma 4 E4B IT is a ~8B-parameter instruction-tuned on-device model from "
+            "Google's Gemma 4 family using Per-Layer Embeddings; this export targets the "
+            "text decoder. Source: https://huggingface.co/google/gemma-4-E4B-it"
+        ),
+    ),
+    "google/gemma-4-E2B-it-qat-mobile-transformers": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "Gemma 4 E2B IT QAT is a ~5B-parameter instruction-tuned on-device model from "
+            "Google's Gemma 4 family using Per-Layer Embeddings, trained with quantization-aware "
+            "training; this export targets the text decoder and keeps the checkpoint's own "
+            "quantized weights and, unless exported weights-only, its static INT8 activation "
+            "quantization. "
+            "Source: https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers"
         ),
     ),
     "mistralai/Mistral-7B-Instruct-v0.3": AIModelMetadataFields(
@@ -113,6 +281,53 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1"
         ),
     ),
+    "HuggingFaceTB/SmolLM2-1.7B-Instruct": AIModelMetadataFields(
+        author="HuggingFace",
+        license="Apache-2.0",
+        model_description=(
+            "SmolLM2-1.7B-Instruct is a 1.7B-parameter instruction-tuned causal "
+            "language model from HuggingFace. "
+            "Source: https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct"
+        ),
+    ),
+    "HuggingFaceTB/SmolLM2-360M-Instruct": AIModelMetadataFields(
+        author="HuggingFace",
+        license="Apache-2.0",
+        model_description=(
+            "SmolLM2-360M-Instruct is a 360M-parameter instruction-tuned causal "
+            "language model from HuggingFace. "
+            "Source: https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct"
+        ),
+    ),
+    "HuggingFaceTB/SmolLM2-135M-Instruct": AIModelMetadataFields(
+        author="HuggingFace",
+        license="Apache-2.0",
+        model_description=(
+            "SmolLM2-135M-Instruct is a 135M-parameter instruction-tuned causal "
+            "language model from HuggingFace. "
+            "Source: https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct"
+        ),
+    ),
+    "HuggingFaceTB/SmolLM3-3B": AIModelMetadataFields(
+        author="HuggingFace",
+        license="Apache-2.0",
+        model_description=(
+            "SmolLM3-3B is a 3B-parameter instruction-tuned causal language model "
+            "from HuggingFace, featuring hybrid NoPE/RoPE attention and "
+            "long-context support. "
+            "Source: https://huggingface.co/HuggingFaceTB/SmolLM3-3B"
+        ),
+    ),
+    "HuggingFaceTB/SmolLM3-3B-Base": AIModelMetadataFields(
+        author="HuggingFace",
+        license="Apache-2.0",
+        model_description=(
+            "SmolLM3-3B-Base is a 3B-parameter base causal language model from "
+            "HuggingFace, featuring hybrid NoPE/RoPE attention and long-context "
+            "support. "
+            "Source: https://huggingface.co/HuggingFaceTB/SmolLM3-3B-Base"
+        ),
+    ),
     "openai/gpt-oss-20b": AIModelMetadataFields(
         author="OpenAI",
         license="Apache-2.0",
@@ -120,6 +335,25 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "gpt-oss-20b is a 20B-parameter open-weights causal language model "
             "released by OpenAI. "
             "Source: https://huggingface.co/openai/gpt-oss-20b"
+        ),
+    ),
+    "meta-models/Muse-Glimmer-30B": AIModelMetadataFields(
+        author="Meta",
+        license="Apache-2.0",
+        model_description=(
+            "Muse Glimmer 30B is a 30B-parameter on-device agentic language model "
+            "from Meta with sliding/global attention and gated attention. "
+            "Source: https://huggingface.co/meta-models/Muse-Glimmer-30B"
+        ),
+    ),
+    "meta-models/Muse-Glimmer-30B-assistant": AIModelMetadataFields(
+        author="Meta",
+        license="Apache-2.0",
+        model_description=(
+            "Muse Glimmer 30B assistant is a speculative-decoding drafter "
+            "companion for Meta's Muse Glimmer 30B model (5 transformer layers, "
+            "sliding-window only). "
+            "Source: https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant"
         ),
     ),
     # ---- VLMs ----
@@ -133,35 +367,6 @@ _METADATA: dict[str, AIModelMetadataFields] = {
         ),
     ),
     # ---- Diffusion ----
-    "runwayml/stable-diffusion-v1-5": AIModelMetadataFields(
-        author="Robin Rombach, Patrick Esser, et al.",
-        license="CreativeML Open RAIL-M",
-        model_description=(
-            "Stable Diffusion v1.5 is a latent text-to-image diffusion model "
-            "trained on a subset of LAION-5B that generates images from natural "
-            "language prompts. "
-            "Source: https://huggingface.co/runwayml/stable-diffusion-v1-5"
-        ),
-    ),
-    "sd2-community/stable-diffusion-2-1": AIModelMetadataFields(
-        author="Stability AI",
-        license="CreativeML Open RAIL++-M",
-        model_description=(
-            "Stable Diffusion 2.1 is a latent text-to-image diffusion model from "
-            "Stability AI, fine-tuned from SD 2.0 with reduced restrictive "
-            "filtering. "
-            "Source: https://huggingface.co/sd2-community/stable-diffusion-2-1"
-        ),
-    ),
-    "stabilityai/stable-diffusion-3.5-medium": AIModelMetadataFields(
-        author="Stability AI",
-        license="Stability AI Community License",
-        model_description=(
-            "Stable Diffusion 3.5 Medium is a Multimodal Diffusion Transformer "
-            "(MMDiT-X) text-to-image model from Stability AI. "
-            "Source: https://huggingface.co/stabilityai/stable-diffusion-3.5-medium"
-        ),
-    ),
     "black-forest-labs/FLUX.2-klein-4B": AIModelMetadataFields(
         author="Black Forest Labs",
         license="Apache-2.0",
@@ -171,6 +376,33 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"
         ),
     ),
+    "Wan-AI/Wan2.1-T2V-1.3B-Diffusers": AIModelMetadataFields(
+        author="Wan Team",
+        license="Apache-2.0",
+        model_description=(
+            "Wan 2.1 T2V 1.3B is a 1.3B-parameter text-to-video diffusion "
+            "transformer generating 480p video at up to 81 frames. "
+            "Source: https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+        ),
+    ),
+    "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers": AIModelMetadataFields(
+        author="NVIDIA, Sana",
+        license="Apache-2.0",
+        model_description=(
+            "Sana Sprint 0.6B is a few-step (1-4) text-to-image linear-attention "
+            "diffusion transformer distilled from Sana, generating 1024×1024 images. "
+            "Source: https://huggingface.co/Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers"
+        ),
+    ),
+    "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers": AIModelMetadataFields(
+        author="NVIDIA, Sana",
+        license="Apache-2.0",
+        model_description=(
+            "Sana Sprint 1.6B is a few-step (1-4) text-to-image linear-attention "
+            "diffusion transformer distilled from Sana, generating 1024×1024 images. "
+            "Source: https://huggingface.co/Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers"
+        ),
+    ),
     # ---- Segmentation ----
     "facebook/sam3": AIModelMetadataFields(
         author="N. Carion et al.",
@@ -178,9 +410,46 @@ _METADATA: dict[str, AIModelMetadataFields] = {
         model_description=(
             "SAM 3 is a unified foundation model for promptable segmentation in "
             "images and videos. It can detect, segment, and track objects using "
-            "text or visual prompts such as points, boxes, and masks. This export "
-            "targets image segmentation, re-authored for iOS. "
+            "text or visual prompts such as points, boxes, and masks. "
             "Source: https://github.com/facebookresearch/sam3"
+        ),
+    ),
+    # ---- Embedding ----
+    "openai/clip-vit-base-patch32": AIModelMetadataFields(
+        author="A. Radford et al.",
+        license="MIT",
+        model_description=(
+            "CLIP (Contrastive Language-Image Pretraining) learns joint representations of "
+            "images and text, enabling zero-shot image classification with natural language "
+            "labels. Source: https://huggingface.co/openai/clip-vit-base-patch32"
+        ),
+    ),
+    "laion/clap-htsat-unfused": AIModelMetadataFields(
+        author="Y. Wu et al.",
+        license="Apache-2.0",
+        model_description=(
+            "CLAP (Contrastive Language-Audio Pretraining) learns joint representations of "
+            "audio and text, enabling zero-shot audio classification with natural language "
+            "labels. Source: https://huggingface.co/laion/clap-htsat-unfused"
+        ),
+    ),
+    "google/embeddinggemma-2": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "EmbeddingGemma 2 is a multimodal retrieval embedding model from Google DeepMind "
+            "producing 768-d L2-normalized vectors (Matryoshka prefixes 512/256/128) for text "
+            "and images in one space. "
+            "Source: https://huggingface.co/google/embeddinggemma-2"
+        ),
+    ),
+    "Qwen/Qwen3-Embedding-0.6B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen3-Embedding-0.6B is a multilingual text embedding model from the Qwen3 family "
+            "producing 1024-d L2-normalized vectors (Matryoshka prefixes down to 32) from the "
+            "last token. Source: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
         ),
     ),
 }

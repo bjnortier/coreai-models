@@ -37,14 +37,68 @@ struct InferenceOptionsTests {
     func defaultOptions() {
         let opts = InferenceOptions()
         #expect(opts.maxTokens == nil)
-        #expect(opts.includeLogits == false)
+        #expect(opts.logits == .none)
+        #expect(opts.tokens == .sample)
     }
 
     @Test("Custom options")
     func customOptions() {
-        let opts = InferenceOptions(maxTokens: 50, includeLogits: true)
+        let opts = InferenceOptions(maxTokens: 50, logits: .lastPosition)
         #expect(opts.maxTokens == 50)
+        #expect(opts.logits == .lastPosition)
+    }
+
+    @Test("Presets map to the right (tokens, logits) pairs")
+    func presets() {
+        #expect(InferenceOptions.prefill().tokens == .none)
+        #expect(InferenceOptions.prefill().logits == .none)
+        #expect(InferenceOptions.extend().tokens == .sample)
+        #expect(InferenceOptions.extend().logits == .none)
+        #expect(InferenceOptions.eval().tokens == .none)
+        #expect(InferenceOptions.eval().logits == .allPositions)
+        #expect(InferenceOptions.guided().tokens == .none)
+        #expect(InferenceOptions.guided().logits == .lastPosition)
+        #expect(InferenceOptions.sampleWithLogits().tokens == .sample)
+        #expect(InferenceOptions.sampleWithLogits().logits == .lastPosition)
+        // no-arg default == .extend (sample, no logits) — byte-identical to old includeLogits:false
+        #expect(InferenceOptions().tokens == .sample)
+        #expect(InferenceOptions().logits == .none)
+    }
+
+    @Test("returnsLogits is false only for logits .none")
+    func returnsLogits() {
+        #expect(InferenceOptions(logits: .none).returnsLogits == false)
+        #expect(InferenceOptions(logits: .lastPosition).returnsLogits == true)
+        #expect(InferenceOptions(logits: .allPositions).returnsLogits == true)
+    }
+
+    @available(*, deprecated)
+    @Test("Legacy includeLogits initializer maps to sample + lastPosition or none")
+    func legacyInitializer() {
+        let forced: [Int32] = [4, 5]
+        let on = InferenceOptions(maxTokens: 3, includeLogits: true, forcedContinuation: forced)
+        #expect(on.maxTokens == 3)
+        #expect(on.tokens == .sample)
+        #expect(on.logits == .lastPosition)
+        #expect(on.forcedContinuation == forced)
+
+        let off = InferenceOptions(includeLogits: false)
+        #expect(off.tokens == .sample)
+        #expect(off.logits == .none)
+    }
+
+    @available(*, deprecated)
+    @Test("Legacy includeLogits accessor reads returnsLogits and writes the logits axis")
+    func legacyAccessor() {
+        var opts = InferenceOptions.eval()
         #expect(opts.includeLogits == true)
+
+        opts.includeLogits = false
+        #expect(opts.logits == .none)
+        #expect(opts.tokens == .none)
+
+        opts.includeLogits = true
+        #expect(opts.logits == .lastPosition)
     }
 }
 
@@ -75,11 +129,11 @@ struct GenerateDefaultExtensionTests {
         #expect(outputs[4].tokenId == 20)
     }
 
-    @Test("generate() returns nil logits when includeLogits is false")
+    @Test("generate() returns nil logits when logits is .none")
     func noLogitsWhenNotRequested() async throws {
         let engine = MockEngine(tokens: [42])
 
-        let generation = InferenceOptions(maxTokens: 1, includeLogits: false)
+        let generation = InferenceOptions(maxTokens: 1, logits: .none)
         for try await output in try await engine.generate(
             with: [1],
             samplingConfiguration: SamplingConfiguration.greedy,
@@ -89,11 +143,11 @@ struct GenerateDefaultExtensionTests {
         }
     }
 
-    @Test("generate() returns logits when includeLogits is true")
+    @Test("generate() returns logits when logits is requested")
     func logitsWhenRequested() async throws {
         let engine = MockEngine(tokens: [42], vocabSize: 50)
 
-        let generation = InferenceOptions(maxTokens: 1, includeLogits: true)
+        let generation = InferenceOptions(maxTokens: 1, logits: .lastPosition)
         for try await output in try await engine.generate(
             with: [1],
             samplingConfiguration: SamplingConfiguration.greedy,
@@ -108,7 +162,7 @@ struct GenerateDefaultExtensionTests {
     func logitsHighProbOnTarget() async throws {
         let engine = MockEngine(tokens: [5], vocabSize: 10)
 
-        let generation = InferenceOptions(maxTokens: 1, includeLogits: true)
+        let generation = InferenceOptions(maxTokens: 1, logits: .lastPosition)
         for try await output in try await engine.generate(
             with: [1],
             samplingConfiguration: SamplingConfiguration.greedy,
@@ -128,7 +182,7 @@ struct GenerateDefaultExtensionTests {
     func noLogitsWhenVocabSizeNil() async throws {
         let engine = MockEngine(tokens: [42], vocabSize: nil)
 
-        let generation = InferenceOptions(maxTokens: 1, includeLogits: true)
+        let generation = InferenceOptions(maxTokens: 1, logits: .lastPosition)
         for try await output in try await engine.generate(
             with: [1],
             samplingConfiguration: SamplingConfiguration.greedy,
@@ -208,7 +262,7 @@ struct GenerateMultiCallTests {
             for try await output in try await engine.generate(
                 with: tokens,
                 samplingConfiguration: .greedy,
-                inferenceOptions: InferenceOptions(maxTokens: 1, includeLogits: true)
+                inferenceOptions: .guided(maxTokens: 1)
             ) {
                 got = output
                 break  // Only consume 1 token (GG pattern)
@@ -260,10 +314,7 @@ struct GenerateMultiCallTests {
         for try await output in try await engine.generate(
             with: [1, 2, 3],
             samplingConfiguration: .greedy,
-            inferenceOptions: InferenceOptions(
-                includeLogits: true,
-                forcedContinuation: forced
-            )
+            inferenceOptions: .eval(forcedContinuation: forced)
         ) {
             outputs.append(output)
         }
@@ -356,7 +407,7 @@ struct PartialResetParityTests {
         #expect(referenceTokens.count == totalTokens)
 
         // Use a seeded random number generator for deterministic test execution
-        var rng = SplitMix64(seed: 42)
+        var rng = SeededRandomNumberGenerator(seed: 42)
 
         // Run 20 random partial reset iterations
         for iteration in 0..<20 {
@@ -715,23 +766,84 @@ struct PrefixCachingTests {
         ) {}
         #expect(engine.lastPrefixHitCount == 3)
     }
-}
 
-// MARK: - Deterministic RNG for Tests
+    // MockEngine embeds the same clamp as CoreAIPipelinedEngine and advances history and
+    // processedTokenCount in lockstep, so the +1 pipelined gap is injected by hand below rather than
+    // produced organically. These tests cover the clamp arithmetic and history/count invariants; the
+    // real engine's KV interaction and the organic gap are exercised by the #234 GPU reproduction.
+    @Test("multi-turn prefix clamp when processedTokenCount trails history")
+    func multiTurnPrefixClampWithPipelinedGap() async throws {
+        let engine = MockEngine(tokens: [10, 20, 30, 40, 50], maxContextLength: 200)
 
-/// SplitMix64: fast, deterministic PRNG for reproducible test randomness.
-struct SplitMix64: RandomNumberGenerator {
-    private var state: UInt64
+        // Turn 1: prompt [1, 2, 3], generate 3 tokens
+        var context: [Int32] = [1, 2, 3]
+        for try await output in try await engine.generate(
+            with: context,
+            samplingConfiguration: .greedy,
+            inferenceOptions: InferenceOptions(maxTokens: 3)
+        ) {
+            context.append(output.tokenId)
+        }
+        // context = [1, 2, 3, 10, 20, 30], history.count = 6, processedTokenCount = 6
+        #expect(context.count == 6)
 
-    init(seed: UInt64) {
-        self.state = seed
+        // Simulate pipelined engine gap: last sampled token was never processed.
+        engine.processedTokenCount -= 1
+        // Now: history.count = 6, processedTokenCount = 5 (position 5 has no KV entry)
+
+        // Turn 2: append new user tokens, generate again
+        context.append(contentsOf: [77, 78])
+        for try await output in try await engine.generate(
+            with: context,
+            samplingConfiguration: .greedy,
+            inferenceOptions: InferenceOptions(maxTokens: 2)
+        ) {
+            context.append(output.tokenId)
+        }
+
+        // The clamp must cap the prefix to processedTokenCount (5), not history.count (6).
+        #expect(engine.lastPrefixHitCount == 5)
+        // processedTokenCount should account for: 5 (carried) + 3 (token 30 + two user) + 2 (generated) = 10
+        #expect(engine.processedTokenCount == 10)
     }
 
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
+    @Test("five-turn prefix caching with pipelined gap stays consistent")
+    func fiveTurnPrefixCachingWithPipelinedGap() async throws {
+        let engine = MockEngine(tokens: [10, 20, 30, 40, 50], maxContextLength: 2000)
+
+        var context: [Int32] = [1, 2, 3]
+
+        for turn in 1...5 {
+            // Append user tokens for each turn beyond the first
+            if turn > 1 {
+                context.append(contentsOf: [Int32(turn * 100 + 1), Int32(turn * 100 + 2)])
+            }
+
+            let preGenProcessed = engine.processedTokenCount
+            for try await output in try await engine.generate(
+                with: context,
+                samplingConfiguration: .greedy,
+                inferenceOptions: InferenceOptions(maxTokens: 2)
+            ) {
+                context.append(output.tokenId)
+            }
+
+            // Simulate pipelined gap: last token yielded but not processed.
+            engine.processedTokenCount -= 1
+
+            // History must mirror context (no duplicates from missing truncation).
+            #expect(
+                engine.history.tokens.count == context.count,
+                "Turn \(turn): history (\(engine.history.tokens.count)) drifted from context (\(context.count))"
+            )
+
+            // Prefix hit should reuse all prior KV-valid tokens, not trigger divergence.
+            if turn > 1 {
+                #expect(
+                    engine.lastPrefixHitCount == preGenProcessed,
+                    "Turn \(turn): expected prefix hit \(preGenProcessed), got \(engine.lastPrefixHitCount)"
+                )
+            }
+        }
     }
 }
