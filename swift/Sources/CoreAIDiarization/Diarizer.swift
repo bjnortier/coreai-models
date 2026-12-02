@@ -93,7 +93,8 @@ public enum DiarizationError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unknownMode(let mode): "The bundle has no '\(mode)' mode."
-        case .noLoadableAsset(let mode, let error): "No asset for '\(mode)' loaded: \(error.map { "\($0)" } ?? "none found")"
+        case .noLoadableAsset(let mode, let error):
+            "No asset for '\(mode)' loaded: \(error.map { "\($0)" } ?? "none found")"
         case .missingFunction(let name): "The step asset is missing '\(name)'."
         case .noStepToRepeat: "No step has run yet, so there is none to repeat."
         case .notStreaming: "No stream has been started."
@@ -155,7 +156,9 @@ public actor Diarizer {
                 lastError = error
             }
         }
-        guard case (let model, let assetURL)? = loaded else { throw DiarizationError.noLoadableAsset(mode, underlying: lastError) }
+        guard case (let model, let assetURL)? = loaded else {
+            throw DiarizationError.noLoadableAsset(mode, underlying: lastError)
+        }
         let name = assetURL.lastPathComponent
         let step = try Self.stage("function \(mode) of \(name)") { try StepFunction(model: model, mode: mode) }
         let silencePath = url.appending(path: metadata.silenceEmbeds)
@@ -171,7 +174,11 @@ public actor Diarizer {
     }
 
     private static func loadModel(_ url: URL, options: SpecializationOptions?) async throws -> AIModel {
-        if let options { try await AIModel(contentsOf: url, options: options) } else { try await AIModel(contentsOf: url) }
+        if let options {
+            try await AIModel(contentsOf: url, options: options)
+        } else {
+            try await AIModel(contentsOf: url)
+        }
     }
 
     /// Runs one loading step, naming it in the error: some framework errors carry no detail of their own.
@@ -226,7 +233,9 @@ public actor Diarizer {
                 timing: &timing)
             mark = clock.now
             if let onUpdate {
-                report(output, upTo: min(output.count / numSpeakers, totalMelFrames), reported: &reportedFrames, to: onUpdate)
+                report(
+                    output, upTo: min(output.count / numSpeakers, totalMelFrames), reported: &reportedFrames,
+                    to: onUpdate)
             }
             timing.hostMs += (clock.now - mark).milliseconds
         }
@@ -273,7 +282,10 @@ public actor Diarizer {
         try await pump(finishing: true)
         guard let state = streamState else { throw DiarizationError.notStreaming }
         let totalMelFrames = state.sampleCount / MelConfig.nemotronDiarization.hopLength + 1
-        return (activity(state.output, numFrames: min(state.output.count / metadata.numSpeakers, totalMelFrames)), state.timing)
+        return (
+            activity(state.output, numFrames: min(state.output.count / metadata.numSpeakers, totalMelFrames)),
+            state.timing
+        )
     }
 
     /// What a stream has received and computed. Samples and features older than the next step needs are
@@ -315,7 +327,8 @@ public actor Diarizer {
             let mark = clock.now
             let validFrames = state.sampleCount / hop
             let finalFrames =
-                finishing ? validFrames : min(validFrames, max(0, (state.sampleCount - (config.winLength - lead)) / hop + 1))
+                finishing
+                ? validFrames : min(validFrames, max(0, (state.sampleCount - (config.winLength - lead)) / hop + 1))
             if finalFrames > state.featureEnd {
                 // from two frames before the first new one: the slice's own start pads them, and
                 // pre-emphasis has no sample before it
@@ -323,7 +336,8 @@ public actor Diarizer {
                 let slice = Array(state.pcm[(sliceStart - state.pcmBase)...])
                 let mel = MelSpectrogram.fromPCM(slice, config: config, basis: melBasis)
                 let firstFrame = sliceStart / hop
-                streamState?.features += mel[((state.featureEnd - firstFrame) * numMelBins)..<((finalFrames - firstFrame) * numMelBins)]
+                streamState?.features +=
+                    mel[((state.featureEnd - firstFrame) * numMelBins)..<((finalFrames - firstFrame) * numMelBins)]
                 streamState?.featureEnd = finalFrames
                 let keep = max(0, (finalFrames - 2) * hop)
                 streamState?.pcm.removeFirst(keep - state.pcmBase)
@@ -339,7 +353,9 @@ public actor Diarizer {
             let totalMelFrames = finishing ? validFrames + 1 : Int.max
             let steps: [(Int, Int, Int)]
             if finishing {
-                steps = chunks(numEmbeds: (validFrames + 1 + subsampling - 1) / subsampling).filter { $0.0 >= state.nextStart }
+                steps = chunks(numEmbeds: (validFrames + 1 + subsampling - 1) / subsampling).filter {
+                    $0.0 >= state.nextStart
+                }
             } else if (state.nextStart + chunk + lookahead) * subsampling <= state.featureEnd {
                 steps = [(state.nextStart, chunk, lookahead)]
             } else {
@@ -426,8 +442,9 @@ public actor Diarizer {
         let (logits, chunkEmbeds) = step.readOutputs()
         // drop the cache's left padding and the chunk's right padding
         let offset = geometry.cacheFrames - numCached
+        let logitsPerEmbed = subsampling * numSpeakers
         let stepLogits = Array(
-            logits[(offset * subsampling * numSpeakers)..<((geometry.cacheFrames + numStepEmbeds) * subsampling * numSpeakers)])
+            logits[(offset * logitsPerEmbed)..<((geometry.cacheFrames + numStepEmbeds) * logitsPerEmbed)])
         let inputEmbeds = cached + chunkEmbeds[0..<(numStepEmbeds * hidden)]
         cache.update(
             inputEmbeds: inputEmbeds, logits: stepLogits, silenceEmbeds: silenceEmbeds,
@@ -462,7 +479,8 @@ public actor Diarizer {
         let numSpeakers = metadata.numSpeakers
         let probabilities = output.prefix(numFrames * numSpeakers).map { 1 / (1 + exp(-$0)) }
         return SpeakerActivity(
-            probabilities: probabilities, numFrames: numFrames, numSpeakers: numSpeakers, frameSeconds: Self.frameSeconds)
+            probabilities: probabilities, numFrames: numFrames, numSpeakers: numSpeakers,
+            frameSeconds: Self.frameSeconds)
     }
 
     /// Seconds of audio one mel frame, and so one activity frame, covers.
@@ -572,7 +590,8 @@ private final class StepFunction: @unchecked Sendable {
         var outputs = InferenceFunction.MutableViews()
         outputs.insert(&logits, for: "logits")
         outputs.insert(&chunkEmbeds, for: "chunk_embeds")
-        _ = try await function.run(inputs: inputs, states: InferenceFunction.MutableViews(), outputViews: consume outputs)
+        _ = try await function.run(
+            inputs: inputs, states: InferenceFunction.MutableViews(), outputViews: consume outputs)
     }
 }
 

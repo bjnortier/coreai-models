@@ -58,7 +58,9 @@ struct DiarizationRunner: AsyncParsableCommand {
 
         let pcm = try MelSpectrogram.loadAndResample(URL(filePath: audio), targetSampleRate: 16_000)
         let seconds = Double(pcm.count) / 16_000
-        print("audio \(String(format: "%.1f", seconds)) s | load: diarizer \(String(format: "%.1f", loadSeconds)) s (\(await diarizer.assetName))")
+        print(
+            "audio \(String(format: "%.1f", seconds)) s | load: diarizer \(String(format: "%.1f", loadSeconds)) s (\(await diarizer.assetName))"
+        )
 
         mark = clock.now
         let (activity, timing) = try await diarizer.diarize(pcm: pcm)
@@ -70,9 +72,11 @@ struct DiarizationRunner: AsyncParsableCommand {
         settings.minSegmentSeconds = minSegment
         let segments = activity.segments(settings)
 
-        print(String(
-            format: "diarization %.2f s (%d steps: %.0f ms steps, %.0f ms host, %.0f ms features), %.0fx real time",
-            diarizeSeconds, timing.steps, timing.stepsMs, timing.hostMs, timing.featuresMs, seconds / diarizeSeconds))
+        print(
+            String(
+                format: "diarization %.2f s (%d steps: %.0f ms steps, %.0f ms host, %.0f ms features), %.0fx real time",
+                diarizeSeconds, timing.steps, timing.stepsMs, timing.hostMs, timing.featuresMs, seconds / diarizeSeconds
+            ))
         print("speakers: \(Set(segments.map(\.speaker)).count), turns: \(segments.count)\n")
         for segment in segments {
             print("[\(Self.clock(segment.start)) - \(Self.clock(segment.end))] Speaker \(segment.speaker)")
@@ -81,8 +85,9 @@ struct DiarizationRunner: AsyncParsableCommand {
         if let rttm {
             let file = URL(filePath: audio).deletingPathExtension().lastPathComponent
             let lines = segments.map {
-                String(format: "SPEAKER %@ 1 %.3f %.3f <NA> <NA> speaker_%d <NA> <NA>",
-                       file, $0.start, $0.end - $0.start, $0.speaker)
+                String(
+                    format: "SPEAKER %@ 1 %.3f %.3f <NA> <NA> speaker_%d <NA> <NA>",
+                    file, $0.start, $0.end - $0.start, $0.speaker)
             }
             try (lines.joined(separator: "\n") + "\n").write(to: URL(filePath: rttm), atomically: true, encoding: .utf8)
         }

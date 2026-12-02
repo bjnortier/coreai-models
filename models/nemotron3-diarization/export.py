@@ -17,25 +17,29 @@
 # ///
 """Export Nemotron-3-Diarization as static-shape streaming steps.
 
-The HF forward (`Nemotron3DiarizationForAudioFrameClassification`) is a Python loop: every chunk re-encodes
-`[speaker cache | FIFO | chunk | look-ahead]` from scratch, then `Nemotron3DiarizationSpeakerCache.update` moves
-frames from the FIFO into the speaker cache and, when the cache overflows, compresses it with a score-and-top-k
-policy. torch.export cannot capture that loop, and the cache policy is a few hundred scalar ops on at most ~500
-frames, so it stays on the host. What is exported is one encoder step per latency mode:
+The HF forward (`Nemotron3DiarizationForAudioFrameClassification`) is a Python loop: every chunk
+re-encodes `[speaker cache | FIFO | chunk | look-ahead]` from scratch, then
+`Nemotron3DiarizationSpeakerCache.update` moves frames from the FIFO into the speaker cache and,
+when the cache overflows, compresses it with a score-and-top-k policy. torch.export cannot capture
+that loop, and the cache policy is a few hundred scalar ops on at most ~500 frames, so it stays on
+the host. What is exported is one encoder step per latency mode:
 
-    cached_embeds  [1, C, 512]    speaker cache + FIFO frames, LEFT-padded with zeros to C
-    chunk_features [1, K*8, 128]  log-mel frames of the chunk and its look-ahead, right-padded to K*8
-    key_mask       [1, C+K]       1 for a valid frame, 0 for padding
+    cached_embeds  [1, C, 512]      speaker cache + FIFO frames, LEFT-padded with zeros to C
+    chunk_features [1, K*8, 128]    log-mel frames of the chunk and its look-ahead,
+                                    right-padded to K*8
+    key_mask       [1, C+K]         1 for a valid frame, 0 for padding
  -> logits         [1, (C+K)*8, 8]  speaker logits at 10 ms
     chunk_embeds   [1, K, 512]      the chunk's encoder inputs, for the host to push into the FIFO
 
-Left padding is what makes one static shape exact. The HF step concatenates the valid frames and numbers them
-0..n-1 for RoPE; padding the cache on the left shifts every valid frame by the same offset, and RoPE attention
-scores depend only on position differences, so the valid frames see exactly what they see in HF. Padding
-between the cache and the chunk would change those differences.
+Left padding is what makes one static shape exact. The HF step concatenates the valid frames and
+numbers them 0..n-1 for RoPE; padding the cache on the left shifts every valid frame by the same
+offset, and RoPE attention scores depend only on position differences, so the valid frames see
+exactly what they see in HF. Padding between the cache and the chunk would change those
+differences.
 
-The padding frames are also zeroed before the upsampler: its kernel-3 Conv1d reads one frame either side, and the
-HF step sees its own zero padding there, not the transformer output of a padding frame.
+The padding frames are also zeroed before the upsampler: its kernel-3 Conv1d reads one frame either
+side, and the HF step sees its own zero padding there, not the transformer output of a padding
+frame.
 
 Usage::
 
@@ -49,7 +53,6 @@ import shutil
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
 import transformers
 from coreai.runtime import AIModelAssetMetadata
@@ -58,15 +61,18 @@ from huggingface_hub import hf_hub_download
 
 DEFAULT_MODEL = "nvidia/Nemotron-3-Diarization"
 
-# Additive attention bias for padding keys. exp(-1e4) underflows to 0 in float16 as in float32, and -1e4 stays
-# well inside float16 range, unlike -inf, which turns a fully masked row into NaN.
+# Additive attention bias for padding keys. exp(-1e4) underflows to 0 in float16 as in float32, and
+# -1e4 stays well inside float16 range, unlike -inf, which turns a fully masked row into NaN.
 MASK_BIAS = -1e4
 
 ASSET_NAME = "diarization_step.aimodel"
 
 
 class DiarizationStep(torch.nn.Module):
-    """One streaming step of the HF model, at a static window of `num_cache_frames + num_chunk_frames` frames."""
+    """One streaming step of the HF model.
+
+    Runs at a static window of `num_cache_frames + num_chunk_frames` frames.
+    """
 
     def __init__(
         self,
@@ -105,7 +111,9 @@ class DiarizationStep(torch.nn.Module):
 
         hidden_states = self.input_layer_norm(hidden_states)
         for layer in self.layers:
-            hidden_states = layer(hidden_states, attention_mask=bias, position_embeddings=position_embeddings)
+            hidden_states = layer(
+                hidden_states, attention_mask=bias, position_embeddings=position_embeddings
+            )
         hidden_states = self.proj(self.layer_norm(hidden_states))
         hidden_states = hidden_states * key_mask[..., None].to(dtype)
         logits = self.classifier(self.upsampler(hidden_states))
@@ -115,12 +123,13 @@ class DiarizationStep(torch.nn.Module):
 def load_model(
     model_name: str, attn_implementation: str = "eager"
 ) -> "transformers.Nemotron3DiarizationForAudioFrameClassification":
-    """The HF model in float32. Either attention takes our additive bias as its `attention_mask` unchanged.
+    """The HF model in float32.
 
-    `eager` is HF's reference: separate matmuls and a float32 softmax. `sdpa` is one
-    `scaled_dot_product_attention`, which Core AI keeps fused. Export with `sdpa`: on an iPhone 15 Pro the eager
-    graph allocated ~600-900 MB of intermediates per step (31 layers of float32 score matrices), enough to have
-    the app killed.
+    Either attention takes our additive bias as its `attention_mask` unchanged. `eager` is HF's
+    reference: separate matmuls and a float32 softmax. `sdpa` is one `scaled_dot_product_attention`,
+    which Core AI keeps fused. Export with `sdpa`: on an iPhone 15 Pro the eager graph allocated
+    ~600-900 MB of intermediates per step (31 layers of float32 score matrices), enough to have the
+    app killed.
     """
     model = transformers.AutoModelForAudioFrameClassification.from_pretrained(
         model_name, attn_implementation=attn_implementation, dtype=torch.float32
@@ -131,8 +140,9 @@ def load_model(
 def mode_geometry(model_name: str, config) -> dict[str, dict]:
     """Static window of every mode, in encoder frames, plus the cache sizes the host runs it with.
 
-    Streaming modes come from `processor_config.json`, the processor being their single source of truth in HF.
-    `offline` is what the HF forward does when given a whole recording: 30.4 s chunks with a 40-frame FIFO.
+    Streaming modes come from `processor_config.json`, the processor being their single source of
+    truth in HF. `offline` is what the HF forward does when given a whole recording: 30.4 s chunks
+    with a 40-frame FIFO.
     """
     with open(hf_hub_download(model_name, "processor_config.json")) as f:
         streaming_modes = json.load(f)["streaming_modes"]
@@ -153,7 +163,8 @@ def mode_geometry(model_name: str, config) -> dict[str, dict]:
         "speaker_cache_update_period": config.speaker_cache_update_period,
     }
     for g in geometry.values():
-        # before a step the cache holds at most `speaker_cache_length` frames and the FIFO at most `fifo_length`
+        # before a step the cache holds at most `speaker_cache_length` frames and the FIFO at most
+        # `fifo_length`
         g["cache_frames"] = streaming.speaker_cache_length + g["fifo_length"]
         g["window_frames"] = g["cache_frames"] + g["chunk_frames"] + g["lookahead_frames"]
     return geometry
@@ -172,7 +183,9 @@ def step_inputs(geometry: dict, config, dtype: torch.dtype) -> dict[str, torch.T
 
 
 def build_step(model, geometry: dict, dtype: torch.dtype) -> DiarizationStep:
-    step = DiarizationStep(model, geometry["cache_frames"], geometry["chunk_frames"] + geometry["lookahead_frames"])
+    step = DiarizationStep(
+        model, geometry["cache_frames"], geometry["chunk_frames"] + geometry["lookahead_frames"]
+    )
     return step.to(dtype).eval()
 
 
@@ -181,16 +194,19 @@ def _metadata(model_name: str, modes: list[str]) -> AIModelAssetMetadata:
     metadata.author = "NVIDIA"
     metadata.license = "OpenMDW-1.1"
     metadata.model_description = (
-        f"Nemotron-3-Diarization streaming step, one function per mode ({', '.join(modes)}): a 31-layer RoPE Transformer encoder over "
-        f"[speaker cache | FIFO | chunk | look-ahead] with a Sortformer head giving 8 arrival-ordered speaker "
-        f"activities at 10 ms. Source: https://huggingface.co/{model_name}"
+        f"Nemotron-3-Diarization streaming step, one function per mode ({', '.join(modes)}): "
+        "a 31-layer RoPE Transformer encoder over [speaker cache | FIFO | chunk | look-ahead] "
+        "with a Sortformer head giving 8 arrival-ordered speaker activities at 10 ms. "
+        f"Source: https://huggingface.co/{model_name}"
     )
     metadata.creation_date = int(time.time())
     return metadata
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dtype", choices=["float16", "float32"], default="float16")
     parser.add_argument(
@@ -205,7 +221,9 @@ def main():
         default="sdpa",
         help="attention kernel: fused SDPA (default) or HF's eager matmul + float32 softmax",
     )
-    parser.add_argument("--output-dir", default=str(Path(__file__).resolve().parents[2] / "exports"))
+    parser.add_argument(
+        "--output-dir", default=str(Path(__file__).resolve().parents[2] / "exports")
+    )
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -228,8 +246,11 @@ def main():
     converter = TorchConverter(mode=TorchConverter.Mode.RELEASE)
     for mode in args.modes:
         g = geometry[mode]
-        print(f"[INFO] Exporting {mode}: window {g['window_frames']} frames ({g['cache_frames']} cache + "
-              f"{g['chunk_frames']} chunk + {g['lookahead_frames']} look-ahead)...")
+        print(
+            f"[INFO] Exporting {mode}: window {g['window_frames']} frames "
+            f"({g['cache_frames']} cache + {g['chunk_frames']} chunk + "
+            f"{g['lookahead_frames']} look-ahead)..."
+        )
         step = build_step(model, g, dtype)
         with torch.no_grad():
             exported = torch.export.export(step, args=(), kwargs=step_inputs(g, config, dtype))
@@ -243,11 +264,13 @@ def main():
     program.save_asset(bundle_dir / ASSET_NAME, _metadata(args.model, args.modes))
     print(f"[INFO] Saved {bundle_dir / ASSET_NAME}.")
 
-    # the learned embedding the host writes into the reserved silence slots of a compressed speaker cache
+    # the learned embedding the host writes into the reserved silence slots of a compressed
+    # speaker cache
     silence = model.silence_embeds.detach().to(torch.float32).numpy()
     silence.astype("<f4").tofile(bundle_dir / "silence_embeds.f32")
 
     streaming = config.streaming_config
+    silence_frames_per_speaker = streaming.speaker_cache_silence_frames_per_speaker
     metadata = {
         "model": args.model,
         "dtype": args.dtype,
@@ -268,7 +291,7 @@ def main():
         "silence_embeds": "silence_embeds.f32",
         "speaker_cache": {
             "speaker_cache_length": streaming.speaker_cache_length,
-            "speaker_cache_silence_frames_per_speaker": streaming.speaker_cache_silence_frames_per_speaker,
+            "speaker_cache_silence_frames_per_speaker": silence_frames_per_speaker,
             "prediction_score_threshold": streaming.prediction_score_threshold,
             "latest_frames_score_boost": streaming.latest_frames_score_boost,
             "min_positive_scores_rate": streaming.min_positive_scores_rate,

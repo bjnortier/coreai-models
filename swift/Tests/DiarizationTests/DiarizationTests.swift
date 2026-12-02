@@ -21,7 +21,8 @@ private func activity(seconds: Double, speakers: Int = 2, spans: [(speaker: Int,
             probabilities[frame * speakers + span.speaker] = 1
         }
     }
-    return SpeakerActivity(probabilities: probabilities, numFrames: numFrames, numSpeakers: speakers, frameSeconds: 0.01)
+    return SpeakerActivity(
+        probabilities: probabilities, numFrames: numFrames, numSpeakers: speakers, frameSeconds: 0.01)
 }
 
 @Suite("Speaker turns")
@@ -29,10 +30,11 @@ struct SpeakerSegmentTests {
     @Test("Turns bridge short pauses and drop blips")
     func segments() {
         let act = activity(seconds: 5, spans: [(0, 0, 1), (0, 1.2, 2), (0, 3, 3.1), (1, 2.5, 4)])
-        #expect(act.segments() == [
-            SpeakerSegment(speaker: 0, start: 0, end: 2),
-            SpeakerSegment(speaker: 1, start: 2.5, end: 4),
-        ])
+        #expect(
+            act.segments() == [
+                SpeakerSegment(speaker: 0, start: 0, end: 2),
+                SpeakerSegment(speaker: 1, start: 2.5, end: 4),
+            ])
     }
 
     @Test("A longer bridge merges a turn the default splits")
@@ -67,7 +69,8 @@ struct SpeakerCacheTests {
 
     @Test("Frames stay in the FIFO until it overflows, then the oldest move to the cache")
     func fifo() {
-        var cache = SpeakerCache(policy: policy, fifoLength: 4, updatePeriod: 3, numSpeakers: 2, hiddenSize: 2, subsampling: 2)
+        var cache = SpeakerCache(
+            policy: policy, fifoLength: 4, updatePeriod: 3, numSpeakers: 2, hiddenSize: 2, subsampling: 2)
         push(&cache, frames: 4, first: 0, speaker: 0)
         #expect(cache.numCacheFrames == 0 && cache.numFifoFrames == 4)
         push(&cache, frames: 2, first: 4, speaker: 0)
@@ -78,7 +81,8 @@ struct SpeakerCacheTests {
 
     @Test("A full cache compresses to its capacity, keeping each speaker's silence slot")
     func compress() {
-        var cache = SpeakerCache(policy: policy, fifoLength: 2, updatePeriod: 2, numSpeakers: 2, hiddenSize: 2, subsampling: 2)
+        var cache = SpeakerCache(
+            policy: policy, fifoLength: 2, updatePeriod: 2, numSpeakers: 2, hiddenSize: 2, subsampling: 2)
         for step in 0..<8 { push(&cache, frames: 2, first: 2 * step, speaker: step < 4 ? 0 : 1) }
         #expect(cache.numCacheFrames == 8)
         // two silence slots (one per speaker), whose embedding is all -1
@@ -102,7 +106,8 @@ private enum Exported {
     /// The example's samples, already 16 kHz mono.
     static func pcm() throws -> [Float] {
         let file = try AVAudioFile(forReading: example, commonFormat: .pcmFormatFloat32, interleaved: false)
-        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+        let buffer = try #require(
+            AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
         try file.read(into: buffer)
         let channel = try #require(buffer.floatChannelData?[0])
         return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
@@ -131,7 +136,8 @@ struct DiarizationUpdateTests {
 
 @Suite("Diarizing a stream", .enabled(if: Exported.isPresent), .serialized)
 struct DiarizationStreamTests {
-    @Test("Fed in half seconds, a stream diarizes exactly as the whole recording", arguments: ["low_latency", "offline"])
+    @Test(
+        "Fed in half seconds, a stream diarizes exactly as the whole recording", arguments: ["low_latency", "offline"])
     func streamMatchesTheWholeRecording(mode: String) async throws {
         let pcm = try Exported.pcm()
         let diarizer = try await Diarizer(bundleAt: Exported.bundle, mode: mode)

@@ -47,8 +47,10 @@ struct SpeakerCache {
     var numFifoFrames: Int { fifo.count / hiddenSize }
     var numCachedFrames: Int { numCacheFrames + numFifoFrames }
 
-    init(policy: SpeakerCachePolicy, fifoLength: Int, updatePeriod: Int, numSpeakers: Int, hiddenSize: Int,
-         subsampling: Int) {
+    init(
+        policy: SpeakerCachePolicy, fifoLength: Int, updatePeriod: Int, numSpeakers: Int, hiddenSize: Int,
+        subsampling: Int
+    ) {
         self.fifoLength = fifoLength
         self.updatePeriod = updatePeriod
         self.cacheLength = policy.speakerCacheLength
